@@ -51,6 +51,7 @@ a{color:var(--red)}
 .bnav{display:none}
 .show-sm{display:none}
 .brand svg{display:block;width:100%;height:100%}
+.htable{display:grid;gap:10px;align-items:center;grid-template-columns:minmax(48px,.7fr) repeat(7,minmax(0,1fr))}
 @media (max-width:420px){.wordmark{width:176px !important;height:15.5px !important}}
 .num{font-variant-numeric:tabular-nums}
 .cond{font-stretch:72%}
@@ -78,6 +79,7 @@ a{color:var(--red)}
   .wrap{padding:18px 14px 36px}
   .hide-sm{display:none !important}
   .show-sm{display:inline}
+  .htable{grid-template-columns:minmax(44px,.6fr) repeat(3,minmax(0,1fr))}
   .etable{grid-template-columns:minmax(0,2fr) repeat(2,minmax(0,1fr))}
   .modal-bg{align-items:flex-end;padding:0}
   .modal{border-radius:16px 16px 0 0;max-height:94%}
@@ -106,6 +108,8 @@ const CONFIG = {
 
   // ── Section labels ──
   holdingLabel: "Management",
+  personalLabel: "Personal",
+  homeLabel: "My Home",
   estatesLabel: "Estates",
 
   // ── Backend ──
@@ -126,6 +130,13 @@ const CONFIG = {
     "Repairs & Maintenance", "Capital Improvements", "Cleaning & Turnover", "Landscaping",
     "Pest Control", "Legal & Professional", "Accounting", "Management Fees",
     "Advertising & Leasing", "LLC Fees & Registration", "Bank Fees", "Travel", "Supplies", "Other",
+  ],
+
+  // ── Personal home expenses (mortgage and HOA are tracked on their own) ──
+  homeExpenseCategories: [
+    "Utilities", "Internet & Phone", "Repairs & Maintenance", "Home Improvements", "Appliances & Furniture",
+    "Landscaping & Yard", "Cleaning", "Pest Control", "Security", "Property Tax (not escrowed)",
+    "Insurance (not escrowed)", "Other",
   ],
 
   // ── Tasks ──
@@ -174,6 +185,7 @@ const Ctx = createContext(null);
 const useApp = () => useContext(Ctx);
 
 const HOLDING = "holding";
+const HOME = "home";            // personal residence, kept out of UNL totals
 const COLLECTIONS = ["estates","properties","leases","payments","expenses","tasks","maintenance","documents","vendors"];
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
@@ -200,7 +212,7 @@ const plural = (n, w) => n + " " + (n === 1 ? w : (/[^aeiou]y$/.test(w) ? w.slic
 
 const propById = (db, id) => db.properties.find(p => p.id === id);
 const propLabel = p => p ? (p.name + (p.unit ? ", " + p.unit : "")) : "Entity-level";
-const estateName = (db, id) => id === HOLDING ? CONFIG.companyName : ((db.estates.find(x => x.id === id) || {}).name || "Unknown LLC");
+const estateName = (db, id) => id === HOME ? CONFIG.homeLabel : id === HOLDING ? CONFIG.companyName : ((db.estates.find(x => x.id === id) || {}).name || "Unknown LLC");
 
 /* ── Lease & rent logic ──────────────────────────────────────────── */
 function leaseState(l) {
@@ -300,9 +312,9 @@ function docStatus(d) {
 
 function buildAlerts(db, estateId) {
   const t = today(), ym = ymNow(), out = [];
-  const inScope = r => estateId == null || r.estateId === estateId;
+  const inScope = r => estateId == null ? r.estateId !== HOME : r.estateId === estateId;
   const where = r => estateId == null ? estateName(db, r.estateId) : "";
-  const link = (r, tab) => r.estateId === HOLDING ? { view: "management", tab } : { view: "estate", estateId: r.estateId, tab };
+  const link = (r, tab) => r.estateId === HOLDING ? { view: "management", tab } : r.estateId === HOME ? { view: "home", tab } : { view: "estate", estateId: r.estateId, tab };
 
   db.leases.filter(inScope).forEach(l => {
     const st = leaseState(l), pl = propLabel(propById(db, l.propertyId));
@@ -448,6 +460,7 @@ const stop = fn => ev => { ev.stopPropagation(); fn(); };
 
 /* ── Form schemas ────────────────────────────────────────────────── */
 const notHolding = ctx => ctx.estateId !== HOLDING;
+const pickProperty = ctx => ctx.estateId !== HOLDING && ctx.estateId !== HOME;
 const vendorNames = ctx => ctx.db.vendors.map(v => v.name).filter(Boolean);
 const SCHEMAS = {
   estate: {
@@ -556,6 +569,31 @@ const SCHEMAS = {
       { k: "notes", label: "Notes", type: "textarea" },
     ],
   },
+  home: {
+    coll: "properties", title: "home", added: "Home saved",
+    defaults: () => ({ type: "Single Family" }),
+    fields: [
+      { type: "section", label: "Home" },
+      { k: "name", label: "Address", req: true, full: true, ph: "Street, city, state ZIP" },
+      { k: "type", label: "Type", type: "select", options: CONFIG.propertyTypes },
+      { k: "sqft", label: "Square feet", type: "number" },
+      { k: "beds", label: "Bedrooms", type: "number" },
+      { k: "baths", label: "Bathrooms", type: "number" },
+      { k: "purchaseDate", label: "Purchase date", type: "date" },
+      { k: "purchasePrice", label: "Purchase price", type: "money" },
+      { k: "estValue", label: "Estimated value today", type: "money", hint: "Used to show your equity" },
+      { type: "section", label: "Mortgage" },
+      { k: "lender", label: "Lender" },
+      { k: "loanRef", label: "Loan number (last 4)" },
+      { k: "originalLoan", label: "Original loan amount", type: "money", hint: "Leave blank to calculate it from your payments" },
+      { k: "interestRate", label: "Interest rate (%)", type: "number" },
+      { k: "rateFixedUntil", label: "Rate fixed until", type: "date" },
+      { k: "maturityDate", label: "Maturity date", type: "date" },
+      { k: "piPayment", label: "Principal & interest / month", type: "money" },
+      { k: "escrowPayment", label: "Escrow (taxes & insurance) / month", type: "money" },
+      { k: "notes", label: "Notes", type: "textarea" },
+    ],
+  },
   expense: {
     coll: "expenses", title: "expense", added: "Expense added",
     defaults: () => ({ date: today() }),
@@ -563,8 +601,8 @@ const SCHEMAS = {
       { k: "description", label: "Description", full: true, ph: "e.g. October HOA dues" },
       { k: "date", label: "Date", type: "date", req: true },
       { k: "amount", label: "Amount", type: "money", req: true },
-      { k: "category", label: "Category", type: "select", options: CONFIG.expenseCategories, req: true },
-      { k: "propertyId", label: "Property", type: "property", blank: "Entity-level (no property)", showIf: notHolding },
+      { k: "category", label: "Category", type: "select", options: ctx => ctx.estateId === HOME ? CONFIG.homeExpenseCategories : CONFIG.expenseCategories, req: true },
+      { k: "propertyId", label: "Property", type: "property", blank: "Entity-level (no property)", showIf: pickProperty },
       { k: "vendor", label: "Vendor / payee", list: vendorNames },
       { k: "notes", label: "Notes", type: "textarea" },
     ],
@@ -579,7 +617,7 @@ const SCHEMAS = {
       { k: "category", label: "Category", type: "select", options: CONFIG.taskCategories },
       { k: "dueDate", label: "Due date", type: "date" },
       { k: "assignee", label: "Assigned to" },
-      { k: "propertyId", label: "Property", type: "property", blank: "None", showIf: notHolding },
+      { k: "propertyId", label: "Property", type: "property", blank: "None", showIf: pickProperty },
       { k: "notes", label: "Notes", type: "textarea" },
     ],
   },
@@ -632,7 +670,7 @@ function optionsFor(f, ctx) {
     const rank = l => ({ "Active": 0, "Month-to-month": 0, "Expired": 1, "Upcoming": 1, "Ended": 2 })[leaseState(l)];
     return ls.slice().sort((a, b) => rank(a) - rank(b)).map(l => ({ value: l.id, label: l.tenantName + " (" + propLabel(propById(ctx.db, l.propertyId)) + ")" + (leaseState(l) === "Ended" ? ", ended" : "") }));
   }
-  return (f.options || []).map(o => ({ value: o, label: o }));
+  return ((typeof f.options === "function" ? f.options(ctx) : f.options) || []).map(o => ({ value: o, label: o }));
 }
 
 function Field({ f, v, set, ctx }) {
@@ -816,7 +854,8 @@ function ExpensesPanel({ estateId }) {
   const [yr, setYr] = useState(today().slice(0, 4));
   const [cat, setCat] = useState("");
   const [prop, setProp] = useState("");
-  const holding = estateId === HOLDING;
+  const holding = estateId === HOLDING || estateId === HOME;
+  const catList = estateId === HOME ? CONFIG.homeExpenseCategories : CONFIG.expenseCategories;
   const all = db.expenses.filter(x => x.estateId === estateId);
   const years = Array.from(new Set(all.map(x => d10(x.date).slice(0, 4)).concat([today().slice(0, 4)]))).filter(Boolean).sort().reverse();
   const list = all.filter(x => (yr === "all" || d10(x.date).slice(0, 4) === yr) && (!cat || x.category === cat) && (!prop || x.propertyId === prop)).sort(byDateDesc("date"));
@@ -828,7 +867,7 @@ function ExpensesPanel({ estateId }) {
     e(PanelHead, { title: "Expenses", right: e(Btn, { onClick: () => app.openForm("expense", null, { estateId }) }, "Add expense") }),
     e("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 } },
       e(FilterSelect, { value: yr, onChange: setYr, options: years.concat([{ value: "all", label: "All years" }]) }),
-      e(FilterSelect, { value: cat, onChange: setCat, options: CONFIG.expenseCategories, all: "All categories" }),
+      e(FilterSelect, { value: cat, onChange: setCat, options: catList, all: "All categories" }),
       !holding && props.length ? e(FilterSelect, { value: prop, onChange: setProp, options: props.map(p => ({ value: p.id, label: propLabel(p) })), all: "All properties" }) : null),
     list.length ? e("div", { style: Object.assign({}, S.card, { padding: "16px 18px", marginBottom: 14 }) },
       e("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, flexWrap: "wrap" } },
@@ -845,7 +884,7 @@ function ExpensesPanel({ estateId }) {
         e("div", { style: Object.assign({}, S.small, { marginTop: 2 }) }, [x.category, holding ? null : (x.propertyId ? propLabel(propById(db, x.propertyId)) : "Entity-level"), x.vendor].filter(Boolean).join(", "), e("span", { className: "show-sm num" }, ", " + fmtDate(x.date)))),
       e("div", { className: "num", style: { fontWeight: 800, whiteSpace: "nowrap" } }, money(x.amount, true)),
       e(Btn, { kind: "link", small: true, onClick: stop(() => app.confirm("Delete this " + money(x.amount, true) + " expense?", () => app.remove("expenses", x.id))) }, "Delete"))))
-      : e(Empty, { title: "No expenses yet", text: "Track mortgage, HOA, insurance, repairs and fees here so each LLC's net income stays accurate.", action: e(Btn, { onClick: () => app.openForm("expense", null, { estateId }) }, "Add expense") }));
+      : e(Empty, { title: "No expenses yet", text: estateId === HOME ? "Track utilities, repairs and improvements. Mortgage and HOA dues are tracked on their own, so don't add them here." : "Track mortgage, HOA, insurance, repairs and fees here so each LLC's net income stays accurate.", action: e(Btn, { onClick: () => app.openForm("expense", null, { estateId }) }, "Add expense") }));
 }
 
 function TasksPanel({ estateId }) {
@@ -972,6 +1011,293 @@ function PortfolioOverview() {
             e("span", { className: "num hide-sm", style: { textAlign: "right", fontWeight: 700, color: st.noi < 0 ? "var(--red)" : "var(--ink)" } }, money(st.noi)))))
           : e(Empty, { title: "No LLCs yet", text: "Add the first estate LLC owned by " + CONFIG.companyName + ".", action: e(Btn, { onClick: () => app.openForm("estate") }, "Add LLC") }))),
     e(FinancePanel, { ids: allIds, year: yr, setYear: setYr, title: "Portfolio income, expenses & profit" }));
+}
+
+/* ── Personal home ─────────────────────────────────────────────── */
+const HOA_PERIODS = { "Monthly": 12, "Quarterly": 4, "Semi-annual": 2, "Annual": 1 };
+const round2 = x => Math.round(x * 100) / 100;
+function jsonArr(s) { try { const a = JSON.parse(s || "[]"); return Array.isArray(a) ? a : []; } catch (err) { return []; } }
+const homeOf = db => db.properties.find(p => p.estateId === HOME);
+function toIso(s) {
+  s = String(s || "").trim();
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/); if (m) return m[0];
+  m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/); if (!m) return "";
+  let y = +m[3]; if (y < 100) y += 2000;
+  return y + "-" + pad(+m[1]) + "-" + pad(+m[2]);
+}
+function parseCsv(text) {
+  const rows = []; let row = [], cur = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += c; }
+    else if (c === '"') q = true;
+    else if (c === ",") { row.push(cur); cur = ""; }
+    else if (c === "\n" || c === "\r") { if (c === "\r" && text[i + 1] === "\n") i++; row.push(cur); rows.push(row); row = []; cur = ""; }
+    else cur += c;
+  }
+  if (cur !== "" || row.length) { row.push(cur); rows.push(row); }
+  return rows.filter(r => r.some(x => String(x).trim() !== ""));
+}
+function parseMortgageCsv(text) {
+  const rows = parseCsv(String(text).replace(/^﻿/, ""));
+  if (rows.length < 2) throw new Error("That file has no transactions.");
+  const h = rows[0].map(x => x.trim().toLowerCase());
+  const col = names => h.findIndex(x => names.indexOf(x) > -1);
+  const iD = col(["date", "transaction date", "posted date", "post date"]), iDesc = col(["description", "memo", "details"]);
+  const iA = col(["amount"]), iB = col(["balance", "principal balance", "running balance"]), iId = col(["transaction id", "id", "reference", "reference number"]);
+  if (iD < 0 || iA < 0 || iB < 0) throw new Error("That file needs Date, Amount and Balance columns.");
+  return rows.slice(1).map(r => {
+    const date = toIso(r[iD]), desc = iDesc > -1 ? String(r[iDesc] || "").trim() : "", amount = num(r[iA]), bal = num(r[iB]);
+    const id = iId > -1 && String(r[iId] || "").trim() ? String(r[iId]).trim() : date + "|" + desc + "|" + amount + "|" + bal;
+    return [id, date, desc, amount, bal];
+  }).filter(t => t[1]);
+}
+function sortTxns(list) {
+  const ts = list.length > 0 && list.every(t => /^\d{14}:\d+$/.test(String(t[0])));
+  const key = t => ts ? String(t[0]).split(":")[0] + String(String(t[0]).split(":")[1]).padStart(5, "0") : String(t[1]).replace(/-/g, "");
+  return list.map((t, i) => [t, i]).sort((a, b) => { const x = key(a[0]), y = key(b[0]); return x === y ? a[1] - b[1] : (x > y ? 1 : -1); }).map(x => x[0]);
+}
+// Rebuilds principal / interest / escrow for each payment from the balance chain and the note rate
+function mortgageAnalysis(p) {
+  const rate = num(p.interestRate) / 1200, pi = num(p.piPayment);
+  const list = sortTxns(jsonArr(p.mortgageTxns));
+  let prev = num(p.originalLoan) > 0 ? num(p.originalLoan) : null, origEstimate = null;
+  if (prev == null && list.length && pi && rate && /payment/i.test(list[0][2]) && !/principal|adjust/i.test(list[0][2])) {
+    prev = round2((num(list[0][4]) + pi) / (1 + rate)); origEstimate = prev;
+  }
+  const rows = [], years = {};
+  const Y = y => years[y] || (years[y] = { paid: 0, principal: 0, interest: 0, escrowIn: 0, taxesIns: 0, refund: 0, extra: 0 });
+  list.forEach(t => {
+    const desc = String(t[2] || ""), amount = num(t[3]), bal = num(t[4]), date = String(t[1]);
+    const kind = /reverse/i.test(desc) ? "reversal" : /adjust/i.test(desc) ? "adjustment" : /principal/i.test(desc) ? "extra"
+      : /surplus|refund/i.test(desc) ? "refund" : /escrow|disburse/i.test(desc) ? "escrow" : /payment/i.test(desc) ? "payment" : "other";
+    const known = prev != null, delta = known ? round2(prev - bal) : 0;
+    const r = { id: t[0], date, desc, amount, balance: bal, kind, principal: 0, interest: 0, escrow: 0 };
+    const y = Y(date.slice(0, 4));
+    if (kind === "payment") {
+      r.principal = delta;
+      if (known && rate) { r.interest = round2(prev * rate); r.escrow = round2(amount - r.principal - r.interest); }
+      y.paid += amount; y.principal += r.principal; y.interest += r.interest; y.escrowIn += r.escrow;
+    } else if (kind === "extra" || kind === "reversal") {
+      r.principal = known ? delta : amount; y.paid += amount; y.extra += amount; y.principal += r.principal;
+    } else if (kind === "escrow") y.taxesIns += -amount;
+    else if (kind === "refund") y.refund += -amount;
+    rows.push(r); prev = bal;
+  });
+  Object.keys(years).forEach(k => { const o = years[k]; Object.keys(o).forEach(f => { o[f] = round2(o[f]); }); });
+  const last = rows.length ? rows[rows.length - 1] : null;
+  return { rows, years, balance: last ? last.balance : 0, lastDate: last ? last.date : "",
+    original: num(p.originalLoan) || origEstimate || 0, estimated: !num(p.originalLoan) && !!origEstimate,
+    extraTotal: round2(sum(rows.filter(r => r.kind === "extra" || r.kind === "reversal"), r => r.amount)) };
+}
+const hoaRows = p => jsonArr(p.hoaSchedule).filter(r => r && r.year).sort((a, b) => String(b.year).localeCompare(String(a.year)));
+function hoaForYear(p, y) {
+  const cur = today().slice(0, 4), rows = hoaRows(p);
+  const r = rows.find(x => String(x.year) === y) || (y <= cur ? rows.find(x => String(x.year) < y) : null);
+  if (!r) return { amount: 0, per: "", periods: 0, total: 0, carried: false };
+  const per = HOA_PERIODS[r.per] || 4, m = +today().slice(5, 7);
+  const periods = y !== cur ? per : per === 12 ? m : per === 4 ? Math.ceil(m / 3) : per === 2 ? (m > 6 ? 2 : 1) : 1;
+  return { amount: num(r.amount), per: r.per || "Quarterly", periods, total: round2(num(r.amount) * periods), carried: String(r.year) !== y };
+}
+function homeYears(db, home, an) {
+  const set = {}, cur = today().slice(0, 4);
+  Object.keys(an.years).forEach(y => { set[y] = 1; });
+  hoaRows(home).forEach(r => { if (String(r.year) <= cur) set[r.year] = 1; });
+  db.expenses.filter(x => x.estateId === HOME).forEach(x => { const y = d10(x.date).slice(0, 4); if (y) set[y] = 1; });
+  set[cur] = 1;
+  return Object.keys(set).sort().reverse();
+}
+function homeYearRow(db, home, an, y) {
+  const m = an.years[y] || { paid: 0, principal: 0, interest: 0, escrowIn: 0, taxesIns: 0, refund: 0, extra: 0 };
+  const hoa = hoaForYear(home, y).total;
+  const other = round2(sum(db.expenses.filter(x => x.estateId === HOME && d10(x.date).slice(0, 4) === y), x => num(x.amount)));
+  return Object.assign({ year: y, hoa, other, cost: round2(m.interest + m.taxesIns + hoa + other) }, m);
+}
+
+function HomeCostTable({ home, an, year, setYear }) {
+  const app = useApp(); const db = app.db;
+  const rows = homeYears(db, home, an).map(y => homeYearRow(db, home, an, y));
+  const T = k => round2(sum(rows, r => r[k]));
+  const cell = (v, extra, hide) => e("span", { className: "num" + (hide ? " hide-sm" : ""), style: Object.assign({ textAlign: "right" }, extra) }, v);
+  const head = (t, hide) => e("span", { className: hide ? "hide-sm" : "", style: { textAlign: "right" } }, t);
+  return e("div", { style: { marginTop: 4 } },
+    e(PanelHead, { title: "Cost of ownership by year" }),
+    e("div", { style: S.card },
+      e("div", { className: "htable", style: { padding: "10px 16px", borderBottom: "1px solid var(--line)", fontSize: 12, color: "var(--muted)", fontWeight: 600 } },
+        e("span", null, "Year"), head("Paid to lender", true), head("Principal"), head("Interest"), head("Taxes & ins.", true), head("HOA", true), head("Other", true), head("Cost of living")),
+      rows.map(r => {
+        const sel = r.year === year;
+        return e("div", { key: r.year, className: "htable click", role: "button", tabIndex: 0, onClick: () => setYear(r.year), onKeyDown: ev => { if (ev.key === "Enter") setYear(r.year); },
+          style: { padding: "11px 16px", borderBottom: "1px solid var(--line)", fontSize: 13.5, background: sel ? "var(--red-soft)" : undefined, boxShadow: sel ? "inset 3px 0 0 var(--red)" : undefined } },
+          e("span", { style: { fontWeight: 800 } }, r.year),
+          cell(money(r.paid), null, true), cell(money(r.principal), { color: "var(--ok)", fontWeight: 700 }), cell(money(r.interest)),
+          cell(money(r.taxesIns), null, true), cell(money(r.hoa), null, true), cell(money(r.other), null, true),
+          cell(money(r.cost), { fontWeight: 800 }));
+      }),
+      e("div", { className: "htable", style: { padding: "12px 16px", fontSize: 13.5, fontWeight: 800 } },
+        e("span", null, "All"), cell(money(T("paid")), null, true), cell(money(T("principal")), { color: "var(--ok)" }), cell(money(T("interest"))),
+        cell(money(T("taxesIns")), null, true), cell(money(T("hoa")), null, true), cell(money(T("other")), null, true), cell(money(T("cost"))))),
+    e("div", { style: Object.assign({}, S.small, { marginTop: 8, lineHeight: 1.45 }) },
+      "Cost of living is interest, taxes and insurance paid from escrow, HOA dues and other home expenses. Principal builds your equity, so it isn't counted as a cost. Tap a year to show it in the cards above."));
+}
+
+function HoaPanel({ home }) {
+  const app = useApp();
+  const rows = hoaRows(home);
+  const cur = +today().slice(0, 4);
+  const [yr, setYr] = useState(String(rows.length ? Math.min(+rows[0].year + 1, cur + 1) : cur));
+  const [amt, setAmt] = useState("");
+  const [per, setPer] = useState(rows.length && rows[0].per ? rows[0].per : "Quarterly");
+  const store = (list, msg) => { app.save("properties", Object.assign({}, home, { hoaSchedule: JSON.stringify(list) })); app.toast(msg); };
+  const add = () => {
+    if (!/^\d{4}$/.test(yr) || !(num(amt) > 0)) { app.toast("Enter a year and an amount", true); return; }
+    store(rows.filter(r => String(r.year) !== yr).concat([{ year: yr, amount: String(num(amt)), per }]), "HOA dues saved for " + yr);
+    setAmt(""); setYr(String(Math.min(+yr + 1, cur + 1)));
+  };
+  return e("div", null,
+    e(PanelHead, { title: "HOA dues" }),
+    e("div", { style: S.card },
+      rows.length ? rows.map(r => e("div", { key: r.year, className: "row" },
+        e("div", { style: { fontWeight: 800, width: 48, flexShrink: 0 } }, r.year),
+        e("div", { style: { flex: 1, minWidth: 0 } },
+          e("div", { className: "num", style: { fontWeight: 700 } }, money(r.amount, true) + " " + String(r.per || "Quarterly").toLowerCase()),
+          e("div", { style: S.small }, money(num(r.amount) * (HOA_PERIODS[r.per] || 4)) + " a year")),
+        e(Btn, { kind: "link", small: true, onClick: () => app.confirm("Remove the " + r.year + " HOA dues?", () => store(rows.filter(x => x.year !== r.year), "HOA dues removed"), "Remove") }, "Remove")))
+        : e("div", { style: Object.assign({}, S.small, { padding: "14px 16px" }) }, "No HOA dues yet. Add the amount for each year."),
+      e("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", padding: "12px 16px", borderTop: "1px solid var(--line)", alignItems: "center" } },
+        e("input", { value: yr, onChange: ev => setYr(ev.target.value.replace(/\D/g, "").slice(0, 4)), inputMode: "numeric", "aria-label": "Year", style: Object.assign({}, S.filter, { width: 72 }) }),
+        e("input", { value: amt, onChange: ev => setAmt(ev.target.value), inputMode: "decimal", placeholder: "Amount", "aria-label": "HOA amount", style: Object.assign({}, S.filter, { width: 96 }) }),
+        e(FilterSelect, { value: per, onChange: setPer, options: Object.keys(HOA_PERIODS) }),
+        e(Btn, { small: true, onClick: add }, "Save"))),
+    e("div", { style: Object.assign({}, S.small, { marginTop: 8, lineHeight: 1.45 }) }, "Years without an entry use the most recent amount. HOA counts toward each year's cost automatically, so don't add it as an expense too."));
+}
+
+function HomeOverview({ home }) {
+  const app = useApp(); const db = app.db;
+  const an = mortgageAnalysis(home);
+  const [yr, setYr] = useState(today().slice(0, 4));
+  const row = homeYearRow(db, home, an, yr);
+  const pi = num(home.piPayment), esc = num(home.escrowPayment);
+  const hoaNow = hoaForYear(home, today().slice(0, 4));
+  const hoaMonthly = hoaNow.amount * (HOA_PERIODS[hoaNow.per] || 4) / 12;
+  const value = num(home.estValue);
+  const bal = an.balance;
+  return e(Fragment, null,
+    e("div", { className: "grid g-kpi" },
+      e(Kpi, { label: "Loan balance", value: money(bal), sub: an.lastDate ? "As of " + fmtDate(an.lastDate) : "Import your transactions" }),
+      e(Kpi, { label: "Equity", value: value ? money(value - bal) : "—", sub: value ? "At " + money(value) + " estimated value" : "Add an estimated value with Edit home" }),
+      e(Kpi, { label: "Monthly housing cost", value: money(pi + esc + hoaMonthly), sub: "Mortgage " + money(pi + esc) + " + HOA " + money(hoaMonthly) }),
+      e(Kpi, { label: yr + " cost of living", value: money(row.cost), sub: "Interest, taxes, insurance, HOA" + (row.other ? ", other" : "") }),
+      e(Kpi, { label: yr + " principal paid", value: money(row.principal), sub: row.extra ? "Includes " + money(row.extra) + " extra" : "Builds your equity" }),
+      e(Kpi, { label: yr + " interest", value: money(row.interest) })),
+    e("div", { style: { display: "flex", justifyContent: "flex-end", margin: "-6px 0 14px" } }, e(YearPick, { years: homeYears(db, home, an), value: yr, onChange: setYr })),
+    e(HomeCostTable, { home, an, year: yr, setYear: setYr }),
+    e("div", { className: "g-2", style: { marginTop: 22 } },
+      e("div", null, e(PanelHead, { title: "Needs attention" }), e(AlertList, { alerts: buildAlerts(db, HOME) })),
+      e(HoaPanel, { home })));
+}
+
+function MortgagePanel({ home }) {
+  const app = useApp();
+  const an = mortgageAnalysis(home);
+  const years = Object.keys(an.years).sort().reverse();
+  const [yr, setYr] = useState(years[0] || today().slice(0, 4));
+  const [busy, setBusy] = useState(false);
+  const fileRef = useRef(null);
+  const onFile = async ev => {
+    const f = ev.target.files && ev.target.files[0]; ev.target.value = "";
+    if (!f) return;
+    setBusy(true);
+    try {
+      const incoming = parseMortgageCsv(await f.text());
+      const existing = jsonArr(home.mortgageTxns), seen = {};
+      existing.forEach(t => { seen[t[0]] = 1; });
+      const fresh = incoming.filter(t => !seen[t[0]]);
+      if (!fresh.length) app.toast("No new transactions in that file");
+      else {
+        await app.save("properties", Object.assign({}, home, { mortgageTxns: JSON.stringify(sortTxns(existing.concat(fresh))) }));
+        app.toast("Imported " + plural(fresh.length, "transaction") + (incoming.length > fresh.length ? " (" + (incoming.length - fresh.length) + " already here)" : ""));
+        setYr(String(fresh.map(t => t[1]).sort().pop()).slice(0, 4));
+      }
+    } catch (err) { app.toast(err.message, true); }
+    setBusy(false);
+  };
+  const importBtn = e(Fragment, null,
+    e("input", { ref: fileRef, type: "file", accept: ".csv,text/csv", style: { display: "none" }, onChange: onFile }),
+    e(Btn, { onClick: () => fileRef.current && fileRef.current.click(), disabled: busy }, busy ? "Importing…" : "Import CSV"));
+  if (!an.rows.length) return e(Fragment, null,
+    e(PanelHead, { title: "Mortgage", right: importBtn }),
+    e(Empty, { title: "No mortgage transactions yet", text: "Export the transaction history (CSV) from your lender's website and import it here. Importing a newer file later only adds the new rows.", action: importBtn }));
+  const pi = num(home.piPayment), esc = num(home.escrowPayment);
+  const paidDown = an.original ? an.original - an.balance : 0;
+  const pct = an.original ? paidDown / an.original * 100 : 0;
+  const mat = d10(home.maturityDate);
+  const left = mat ? Math.max(0, (+mat.slice(0, 4) - +today().slice(0, 4)) * 12 + (+mat.slice(5, 7) - +today().slice(5, 7))) : 0;
+  const fixed = d10(home.rateFixedUntil);
+  const y = an.years[yr] || { paid: 0, principal: 0, interest: 0, escrowIn: 0, taxesIns: 0, refund: 0, extra: 0 };
+  const list = an.rows.filter(r => r.date.slice(0, 4) === yr).slice().reverse();
+  const SUB = { extra: "Extra principal", reversal: "Extra principal reversed", escrow: "Paid from escrow (taxes or insurance)", refund: "Escrow surplus refunded to you", adjustment: "Lender adjustment, no change to balance", other: "" };
+  return e(Fragment, null,
+    e(PanelHead, { title: "Mortgage", right: importBtn }),
+    e("div", { className: "grid g-kpi" },
+      e(Kpi, { label: "Principal balance", value: money(an.balance, true), sub: "As of " + fmtDate(an.lastDate) }),
+      e(Kpi, { label: "Paid off", value: an.original ? (Math.round(pct * 10) / 10) + "%" : "—", sub: an.original ? money(paidDown) + " of " + money(an.original) + (an.estimated ? " (calculated)" : "") : "Add the original loan amount" }),
+      e(Kpi, { label: "Interest rate", value: home.interestRate ? home.interestRate + "%" : "—", sub: fixed ? "Fixed until " + fmtDate(fixed) : null }),
+      e(Kpi, { label: "Monthly payment", value: money(pi + esc, true), sub: "P&I " + money(pi, true) + " + escrow " + money(esc, true) })),
+    an.original ? e("div", { style: { height: 8, background: "var(--field)", border: "1px solid var(--line)", borderRadius: 4, overflow: "hidden", margin: "-4px 0 18px" }, role: "img", "aria-label": Math.round(pct) + "% paid off" },
+      e("div", { style: { height: "100%", width: Math.min(100, pct) + "%", background: "var(--red)" } })) : null,
+    e("div", { className: "g-2" },
+      e("div", null,
+        e(PanelHead, { title: "Payments", right: e(YearPick, { years, value: yr, onChange: setYr }) }),
+        e("div", { className: "grid", style: { gridTemplateColumns: "repeat(auto-fit,minmax(120px,1fr))", gap: 10, marginBottom: 12 } },
+          e(Fact, { label: "Paid to lender", value: money(y.paid, true) }), e(Fact, { label: "Principal", value: money(y.principal, true) }),
+          e(Fact, { label: "Interest", value: money(y.interest, true) }), e(Fact, { label: "Into escrow", value: money(y.escrowIn, true) })),
+        e("div", { style: S.card }, list.map(r => e("div", { key: r.id, className: "row", style: { alignItems: "flex-start" } },
+          e("div", { style: { flex: 1, minWidth: 0 } },
+            e("div", { style: { fontWeight: 700 } }, r.desc),
+            e("div", { style: Object.assign({}, S.small, { marginTop: 2 }) }, fmtDate(r.date) + ". " + (r.kind === "payment" && (r.interest || r.principal) ? "Principal " + money(r.principal, true) + ", interest " + money(r.interest, true) + ", escrow " + money(r.escrow, true) : SUB[r.kind] || ""))),
+          e("div", { style: { textAlign: "right", flexShrink: 0 } },
+            e("div", { className: "num", style: { fontWeight: 800 } }, money(r.kind === "escrow" || r.kind === "refund" ? -r.amount : r.amount, true)),
+            e("div", { className: "num", style: S.small }, "Bal. " + money(r.balance))))))),
+      e("div", null,
+        e(PanelHead, { title: "Loan details", right: e(Btn, { kind: "ghost", small: true, onClick: () => app.openForm("home", home) }, "Edit") }),
+        e("div", { style: Object.assign({}, S.card, { padding: "4px 16px" }) },
+          e(KV, { k: "Lender", v: home.lender }),
+          e(KV, { k: "Loan", v: home.loanRef ? "Ending " + String(home.loanRef).replace(/\D/g, "").slice(-4) : "" }),
+          e(KV, { k: "Original amount", v: an.original ? money(an.original, true) + (an.estimated ? " (calculated)" : "") : "" }),
+          e(KV, { k: "Rate", v: home.interestRate ? home.interestRate + "%" + (fixed ? ", fixed until " + fmtDate(fixed) : "") : "" }),
+          e(KV, { k: "Maturity", v: mat ? fmtDate(mat) + " (" + plural(left, "payment") + " left)" : "" }),
+          e(KV, { k: "Principal & interest", v: pi ? money(pi, true) : "" }),
+          e(KV, { k: "Escrow", v: esc ? money(esc, true) : "" }),
+          e(KV, { k: "Extra principal paid", v: an.extraTotal ? money(an.extraTotal, true) + " all time" : "None" })),
+        e("div", { style: Object.assign({}, S.small, { marginTop: 8, lineHeight: 1.45 }) }, "Principal, interest and escrow for each payment are worked out from the balance change and the interest rate. Import a fresh CSV each month; rows already here are skipped."))));
+}
+
+function HomeView() {
+  const app = useApp(); const db = app.db;
+  const home = homeOf(db);
+  const tab = app.nav.tab || "overview";
+  if (!home) return e("div", { className: "wrap" },
+    e(PageHead, { title: CONFIG.homeLabel, sub: "Your own home, tracked separately from " + CONFIG.companyName }),
+    e(Empty, { title: "Set up your home", text: "Add your address and mortgage details, then import your lender's transaction history to see principal, interest and escrow for every year.",
+      action: e(Btn, { onClick: () => app.openForm("home", null, { estateId: HOME }) }, "Set up your home") }));
+  const n = (coll, f) => db[coll].filter(x => x.estateId === HOME && (!f || f(x))).length || null;
+  const tabs = [["overview", "Overview"], ["mortgage", "Mortgage"], ["expenses", "Expenses"], ["maintenance", "Maintenance", n("maintenance", m => m.status !== "Completed")], ["tasks", "Tasks", n("tasks", t => t.status !== "Done")], ["documents", "Documents", n("documents")]];
+  const specs = [home.type, home.beds ? home.beds + " bd" : null, home.baths ? home.baths + " ba" : null, home.sqft ? Number(home.sqft).toLocaleString() + " sqft" : null].filter(Boolean).join(", ");
+  return e("div", { className: "wrap" },
+    e("div", { style: { background: "var(--chrome)", color: "#fff", borderRadius: 10, padding: "20px 22px 18px", borderBottom: "5px solid var(--red)", marginBottom: 18, display: "flex", justifyContent: "space-between", alignItems: "flex-end", gap: 14, flexWrap: "wrap" } },
+      e("div", { style: { minWidth: 0 } },
+        e("div", { style: { color: "var(--chrome-muted)", fontSize: 13, marginBottom: 8 } }, CONFIG.homeLabel + ", personal and not part of " + CONFIG.companyName),
+        e("h1", { className: "cond", style: Object.assign({}, S.h1, { fontSize: 32, color: "#fff", overflowWrap: "anywhere" }) }, home.name),
+        specs ? e("div", { style: { color: "var(--chrome-muted)", fontSize: 13.5, marginTop: 7 } }, specs) : null),
+      e(Btn, { small: true, kind: "ghost", style: { color: "#fff", borderColor: "#3a3a3d" }, onClick: () => app.openForm("home", home) }, "Edit home")),
+    e(Tabs, { tabs, active: tab, onChange: t => app.go({ view: "home", tab: t }) }),
+    tab === "mortgage" ? e(MortgagePanel, { home })
+      : tab === "expenses" ? e(ExpensesPanel, { estateId: HOME })
+      : tab === "maintenance" ? e(MaintenancePanel, { estate: { id: HOME, name: CONFIG.homeLabel } })
+      : tab === "tasks" ? e(TasksPanel, { estateId: HOME })
+      : tab === "documents" ? e(DocumentsPanel, { estateId: HOME })
+      : e(HomeOverview, { home }));
 }
 
 function ManagementView() {
@@ -1208,7 +1534,7 @@ function MaintenancePanel({ estate }) {
   const prio = p => CONFIG.taskPriorities.indexOf(p);
   const list = all.filter(m => f === "all" || (f === "open" ? m.status !== "Completed" : m.status === "Completed"))
     .sort((a, b) => prio(b.priority) - prio(a.priority) || d10(b.reportedDate).localeCompare(d10(a.reportedDate)));
-  const add = () => app.openForm("maintenance", null, { estateId: estate.id });
+  const add = () => app.openForm("maintenance", null, { estateId: estate.id, defaults: Object.assign(estate.id === HOME ? { reportedBy: "Owner" } : {}, props.length === 1 ? { propertyId: props[0].id } : {}) });
   const cycle = m => {
     const s = CONFIG.maintenanceStatuses, next = s[(s.indexOf(m.status) + 1) % s.length];
     app.save("maintenance", Object.assign({}, m, { status: next }, next === "Completed" && !m.completedDate ? { completedDate: today() } : null));
@@ -1366,11 +1692,13 @@ function Sidebar() {
     head("Portfolio"),
     item("e", CONFIG.estatesLabel, nav.view === "estates", () => app.go({ view: "estates" }), false, db.estates.length),
     db.estates.map(es => item(es.id, es.name, nav.view === "estate" && nav.estateId === es.id, () => app.go({ view: "estate", estateId: es.id }), true)),
-    e("div", { style: { padding: "10px 16px" } }, e(Btn, { small: true, kind: "ghost", style: { color: "#fff", borderColor: "#2e2e31", width: "100%" }, onClick: () => app.openForm("estate") }, "+ Add LLC")));
+    e("div", { style: { padding: "10px 16px" } }, e(Btn, { small: true, kind: "ghost", style: { color: "#fff", borderColor: "#2e2e31", width: "100%" }, onClick: () => app.openForm("estate") }, "+ Add LLC")),
+    head(CONFIG.personalLabel),
+    item("h", CONFIG.homeLabel, nav.view === "home", () => app.go({ view: "home" })));
 }
 function BottomNav() {
   const app = useApp(); const v = app.nav.view;
-  const items = [["management", CONFIG.holdingLabel, v === "management"], ["estates", CONFIG.estatesLabel, v === "estates" || v === "estate"], ["vendors", "Vendors", v === "vendors"]];
+  const items = [["management", CONFIG.holdingLabel, v === "management"], ["estates", CONFIG.estatesLabel, v === "estates" || v === "estate"], ["home", "Home", v === "home"], ["vendors", "Vendors", v === "vendors"]];
   return e("nav", { className: "bnav", "aria-label": "Main", style: { background: "var(--chrome)", borderTop: "1px solid var(--chrome-line)", flexShrink: 0 } },
     items.map(([k, l, active]) => e("button", { key: k, type: "button", onClick: () => app.go({ view: k }), style: { flex: 1, background: "none", border: "none", borderTop: "3px solid " + (active ? "var(--red)" : "transparent"), color: active ? "#fff" : "var(--chrome-muted)", padding: "12px 4px 13px", fontWeight: active ? 800 : 600, fontSize: 13.5, cursor: "pointer" } }, l)));
 }
@@ -1455,6 +1783,7 @@ function App() {
   const view = nav.view === "estates" ? e(EstatesView)
     : nav.view === "estate" ? e(EstateView)
     : nav.view === "vendors" ? e(VendorsView)
+    : nav.view === "home" ? e(HomeView)
     : e(ManagementView);
 
   let modalEl = null;
