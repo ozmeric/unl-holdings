@@ -1185,7 +1185,7 @@ function HomeOverview({ home }) {
   return e(Fragment, null,
     e("div", { className: "grid g-kpi" },
       e(Kpi, { label: "Loan balance", value: money(bal), sub: an.lastDate ? "As of " + fmtDate(an.lastDate) : "Import your transactions" }),
-      e(Kpi, { label: "Equity", value: value ? money(value - bal) : "—", sub: value ? "At " + money(value) + " estimated value" : "Add an estimated value with Edit home" }),
+      e(Kpi, { label: "Equity", value: value ? money(value - bal) : "—", sub: value ? "At " + money(value) + " estimated value" : e(Btn, { kind: "link", small: true, style: { padding: 0 }, onClick: () => app.go({ view: "home", tab: "plan" }) }, "Add your home's value") }),
       e(Kpi, { label: "Monthly housing cost", value: money(pi + esc + hoaMonthly), sub: "Mortgage " + money(pi + esc) + " + HOA " + money(hoaMonthly) }),
       e(Kpi, { label: yr + " cost of living", value: money(row.cost), sub: "Interest, taxes, insurance, HOA" + (row.other ? ", other" : "") }),
       e(Kpi, { label: yr + " principal paid", value: money(row.principal), sub: row.extra ? "Includes " + money(row.extra) + " extra" : "Builds your equity" }),
@@ -1273,6 +1273,209 @@ function MortgagePanel({ home }) {
         e("div", { style: Object.assign({}, S.small, { marginTop: 8, lineHeight: 1.45 }) }, "Principal, interest and escrow for each payment are worked out from the balance change and the interest rate. Import a fresh CSV each month; rows already here are skipped."))));
 }
 
+/* ── Payoff planner ── */
+const ymDiff = (a, b) => (+b.slice(0, 4) - +a.slice(0, 4)) * 12 + (+b.slice(5, 7) - +a.slice(5, 7));
+const kMoney = v => v === 0 ? "$0" : Math.abs(v) >= 1e6 ? "$" + (v / 1e6).toFixed(v % 1e6 ? 1 : 0) + "M" : "$" + Math.round(v / 1000) + "K";
+function durationText(m) { const y = Math.floor(m / 12), mo = m % 12; return [y ? plural(y, "year") : "", mo ? plural(mo, "month") : ""].filter(Boolean).join(" ") || "0 months"; }
+// Month-by-month amortization. At the rate reset the payment is re-amortized over the remaining term; if that comes out lower, today's payment is kept.
+function payoffSim(o) {
+  let bal = Math.max(0, o.balance - (o.lump || 0)), r = o.rate / 1200, pi = o.pi, ym = o.startYm, totalInt = 0, n = 0, lastYm = o.startYm, balAtReset = null;
+  const bals = [bal];
+  const extra = (o.extra || 0) + (o.biweekly ? o.pi / 12 : 0);
+  while (bal > 0.005 && n < 720) {
+    if (o.resetYm && ym === o.resetYm) {
+      balAtReset = bal; r = (o.resetRate != null ? o.resetRate : o.rate) / 1200;
+      const left = Math.max(1, ymDiff(ym, o.maturityYm) + 1);
+      pi = Math.max(pi, r ? bal * r / (1 - Math.pow(1 + r, -left)) : bal / left);   // a higher rate raises the payment; you keep paying at least today's amount
+    }
+    const int = round2(bal * r);
+    let prin = pi - int + extra + (o.annual && +ym.slice(5, 7) === +o.annualMonth ? o.annual : 0);
+    if (prin > bal) prin = bal;
+    totalInt += int; bal = round2(bal - prin); n++; lastYm = ym; ym = ymShift(ym, 1); bals.push(bal);
+  }
+  if (balAtReset == null && o.resetYm) balAtReset = o.resetYm < o.startYm ? null : (ymDiff(o.startYm, o.resetYm) < bals.length ? bals[ymDiff(o.startYm, o.resetYm)] : 0);
+  return { months: n, payoffYm: o.balance - (o.lump || 0) <= 0 ? o.startYm : lastYm, totalInt: round2(totalInt), bals, balAtReset, outlay: round2(o.pi + extra) };
+}
+function niceMax(v) { if (v <= 0) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))), m = v / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p; }
+
+function LineChart({ labels, series, height, ariaLabel }) {
+  const [hiRaw, setHi] = useState(null);
+  const [W, setW] = useState(720);
+  const wrapRef = useRef(null);
+  useEffect(() => {
+    const el = wrapRef.current; if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(es => { const w = Math.round(es[0].contentRect.width); if (w > 0) setW(w); });
+    ro.observe(el); return () => ro.disconnect();
+  }, []);
+  const H = height || (W < 520 ? 220 : 260), L = 50, R = 12, T = 14, B = 26;
+  const n = labels.length;
+  const hi = hiRaw != null && hiRaw < n ? hiRaw : null;
+  const yMax = niceMax(Math.max(1, ...series.map(s => Math.max(...s.values))));
+  const x = i => L + (n > 1 ? i / (n - 1) : 0) * (W - L - R);
+  const y = v => T + (1 - v / yMax) * (H - T - B);
+  const years = Math.max(1, Math.ceil(n / 12)), maxTicks = Math.max(3, Math.floor((W - L - R) / 64));
+  const step = [1, 2, 5, 10].find(st => years / st <= maxTicks) || 10;
+  const xt = []; labels.forEach((ym, i) => { if (ym.slice(5) === "01" && +ym.slice(0, 4) % step === 0) xt.push(i); });
+  const yt = [0, .25, .5, .75, 1].map(f => f * yMax);
+  const path = vals => vals.map((v, i) => (i ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1)).join(" ");
+  // direct labels sit at each series' labelIdx (e.g. its payoff point), nudged apart when they'd collide
+  const ends = series.map(s => { const i = Math.max(0, Math.min(n - 1, s.labelIdx != null ? s.labelIdx : n - 1)); const right = x(i) > W * 0.78; return { name: s.name, x: right ? x(i) - 6 : x(i) + 6, anchor: right ? "end" : "start", y: y(s.values[i]) + (s.pos === "below" ? 17 : -8) }; }).sort((a, b) => b.y - a.y);
+  for (let i = 1; i < ends.length; i++) if (Math.abs(ends[i].x - ends[i - 1].x) < 96 && ends[i - 1].y - ends[i].y < 14) ends[i].y = ends[i - 1].y - 14;
+  const move = cx => { const el = wrapRef.current; if (!el) return; const b = el.getBoundingClientRect(); const px = (cx - b.left) / b.width * W; setHi(Math.max(0, Math.min(n - 1, Math.round((px - L) / (W - L - R) * (n - 1))))); };
+  return e("div", { ref: wrapRef, style: { position: "relative" }, onMouseMove: ev => move(ev.clientX), onMouseLeave: () => setHi(null), onTouchMove: ev => move(ev.touches[0].clientX), onTouchEnd: () => setHi(null) },
+    e("div", { style: { display: "flex", gap: 16, flexWrap: "wrap", fontSize: 12.5, color: "var(--muted)", marginBottom: 6 } },
+      series.map(s => e("span", { key: s.name, style: { display: "inline-flex", alignItems: "center", gap: 6 } },
+        e("svg", { width: 22, height: 8, "aria-hidden": "true" }, e("line", { x1: 1, y1: 4, x2: 21, y2: 4, stroke: s.color, strokeWidth: s.w || 2, strokeDasharray: s.dash || null, strokeLinecap: "round" })), s.name))),
+    e("svg", { viewBox: "0 0 " + W + " " + H, width: W, height: H, role: "img", "aria-label": ariaLabel, style: { display: "block", overflow: "visible" } },
+      yt.map((v, i) => e("g", { key: "y" + i },
+        e("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--line)", strokeWidth: 1 }),
+        e("text", { x: L - 8, y: y(v) + 4, textAnchor: "end", fontSize: 11, fill: "var(--muted)" }, kMoney(v)))),
+      xt.map(i => e("text", { key: "x" + i, x: x(i), y: H - 6, textAnchor: "middle", fontSize: 11, fill: "var(--muted)" }, labels[i].slice(0, 4))),
+      series.map(s => e("path", { key: s.name, d: path(s.values), fill: "none", stroke: s.color, strokeWidth: s.w || 2, strokeDasharray: s.dash || null, strokeLinejoin: "round", strokeLinecap: "round" })),
+      (W < 520 ? [] : ends).map(en => e("text", { key: "l" + en.name, x: en.x, y: en.y, textAnchor: en.anchor, fontSize: 11.5, fontWeight: 700, fill: "var(--ink)", stroke: "var(--card)", strokeWidth: 3, paintOrder: "stroke" }, en.name)),
+      hi != null ? e("g", null,
+        e("line", { x1: x(hi), x2: x(hi), y1: T, y2: H - B, stroke: "var(--muted)", strokeWidth: 1 }),
+        series.map(s => e("circle", { key: "c" + s.name, cx: x(hi), cy: y(s.values[hi]), r: 4, fill: s.color, stroke: "var(--card)", strokeWidth: 2 }))) : null),
+    hi != null ? e("div", { style: { position: "absolute", top: 26, left: (x(hi) / W * 100 > 55 ? "auto" : (x(hi) / W * 100 + 2) + "%"), right: (x(hi) / W * 100 > 55 ? (100 - x(hi) / W * 100 + 2) + "%" : "auto"), background: "var(--card)", border: "1px solid var(--line)", borderRadius: 8, padding: "8px 10px", fontSize: 12.5, boxShadow: "0 8px 24px rgba(0,0,0,.12)", pointerEvents: "none", whiteSpace: "nowrap" } },
+      e("div", { style: { fontWeight: 800, marginBottom: 4 } }, ymLabel(labels[hi])),
+      series.map(s => e("div", { key: "t" + s.name, style: { display: "flex", gap: 10, justifyContent: "space-between" } }, e("span", { style: { color: "var(--muted)" } }, s.name), e("span", { className: "num", style: { fontWeight: 700 } }, money(s.values[hi]))))) : null);
+}
+
+function PayoffPlanner({ home }) {
+  const app = useApp();
+  const an = mortgageAnalysis(home);
+  const saved = (() => { try { return JSON.parse(home.payoffPlan || "{}") || {}; } catch (err) { return {}; } })();
+  const lastPay = an.rows.filter(r => r.kind === "payment").pop();
+  const startYm = lastPay ? ymShift(lastPay.date.slice(0, 7), 1) : ymShift(ymNow(), 1);
+  const recentExtra = sum(an.rows.filter(r => (r.kind === "extra" || r.kind === "reversal") && r.date.slice(0, 7) > ymShift(ymNow(), -6)), r => r.amount);
+  const habit = Math.max(0, Math.round(recentExtra / 6));
+  const fixedYm = d10(home.rateFixedUntil).slice(0, 7), matYm = d10(home.maturityDate).slice(0, 7) || ymShift(startYm, 360);
+  const rate = num(home.interestRate), pi = num(home.piPayment);
+  const [extra, setExtra] = useState(saved.extra != null ? String(saved.extra) : String(habit || 0));
+  const [biweekly, setBiweekly] = useState(!!saved.biweekly);
+  const [annual, setAnnual] = useState(saved.annual ? String(saved.annual) : "");
+  const [annualMonth, setAnnualMonth] = useState(String(saved.annualMonth || 4));
+  const [lump, setLump] = useState(saved.lump ? String(saved.lump) : "");
+  const [resetRate, setResetRate] = useState(saved.resetRate != null ? String(saved.resetRate) : String(rate || ""));
+  const [goal, setGoal] = useState(saved.goal ? String(saved.goal) : "");
+  const [value, setValue] = useState(home.estValue || "");
+  const [growth, setGrowth] = useState(saved.growth != null ? String(saved.growth) : "3");
+  if (!an.rows.length || !rate || !pi) return e(Empty, { title: "Add your mortgage first", text: "The planner needs your balance, interest rate and principal & interest payment. Import your transactions on the Mortgage tab and fill in the loan details.", action: e(Btn, { onClick: () => app.go({ view: "home", tab: "mortgage" }) }, "Go to Mortgage") });
+
+  const base = { balance: an.balance, rate, pi, startYm, resetYm: fixedYm && fixedYm >= startYm ? fixedYm : "", resetRate: resetRate === "" ? rate : num(resetRate), maturityYm: matYm };
+  const plan = { extra: num(extra), biweekly, annual: num(annual), annualMonth: +annualMonth, lump: num(lump) };
+  const sched = payoffSim(base), pace = payoffSim(Object.assign({}, base, { extra: habit })), mine = payoffSim(Object.assign({}, base, plan));
+  const savedM = sched.months - mine.months, savedInt = round2(sched.totalInt - mine.totalInt);
+  const goalYm = /^\d{4}$/.test(goal) ? goal + "-12" : "";
+  let need = null;
+  if (goalYm) {
+    const fits = ex => payoffSim(Object.assign({}, base, plan, { extra: ex })).payoffYm <= goalYm;
+    if (fits(0)) need = 0; else if (!fits(an.balance)) need = -1; else { let lo = 0, hi = an.balance; for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (fits(mid)) hi = mid; else lo = mid; } need = Math.ceil(hi / 10) * 10; }
+  }
+  const storePlan = () => {
+    app.save("properties", Object.assign({}, home, { estValue: String(num(value) || ""), payoffPlan: JSON.stringify(Object.assign({}, plan, { resetRate: num(resetRate), goal, growth: num(growth) })) }));
+    app.toast("Plan saved");
+  };
+  const quick = [["+$300", { e: 300 }], ["+$500", { e: 500 }], ["+$1,000", { e: 1000 }], ["Biweekly", { b: true }]];
+  const lbl = (t, kids, hint) => e("label", { style: { display: "block" } }, e("span", { style: S.label }, t), kids, hint ? e("span", { style: Object.assign({}, S.small, { display: "block", marginTop: 4 }) }, hint) : null);
+  const moneyInput = (v, set, aria) => e("div", { style: { position: "relative" } },
+    e("span", { style: { position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", color: "var(--muted)", fontWeight: 600 } }, "$"),
+    e("input", { value: v, onChange: ev => set(ev.target.value.replace(/[^\d.]/g, "")), inputMode: "decimal", "aria-label": aria, style: Object.assign({}, S.input, { paddingLeft: 24 }) }));
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+  // charts
+  const N = Math.max(sched.bals.length, pace.bals.length, mine.bals.length);
+  const labels = Array.from({ length: N }, (_, i) => ymShift(startYm, i - 1));
+  const pad0 = a => a.concat(Array(Math.max(0, N - a.length)).fill(0));
+  const V = num(value), g = num(growth) / 100;
+  const valAt = i => V * Math.pow(1 + g, i / 12);
+  const eq = bals => pad0(bals).map((b, i) => round2(valAt(i) - b));
+  const eqAt = (sim, ym) => { const i = Math.max(0, ymDiff(labels[0], ym)); const b = i < sim.bals.length ? sim.bals[i] : 0; return round2(valAt(i) - b); };
+  const tenYm = ymShift(labels[0], 120);
+  const eqPlan = V ? eq(mine.bals) : [], eqPace = V ? eq(pace.bals) : [];
+  let gapIdx = Math.round(N * 0.3), gapMax = -1;
+  eqPlan.forEach((v, i) => { const gp = v - eqPace[i]; if (gp > gapMax) { gapMax = gp; gapIdx = i; } });
+  if (gapMax <= 0) gapIdx = Math.round(N * 0.3);
+  const C = { sched: "var(--muted)", pace: "var(--ink)", mine: "var(--red)" };
+
+  const cmpRows = [
+    ["Debt-free", s => ymLabel(s.payoffYm, true)],
+    ["Time saved", s => s === sched ? "—" : durationText(Math.max(0, sched.months - s.months))],
+    ["Interest still to pay", s => money(s.totalInt)],
+    ["Interest saved", s => s === sched ? "—" : money(sched.totalInt - s.totalInt)],
+    base.resetYm ? ["Balance at rate reset (" + ymLabel(base.resetYm, true) + ")", s => money(s.balAtReset || 0)] : null,
+    ["Monthly outlay now", s => money(s.outlay, true)],
+  ].filter(Boolean);
+  const cols = [["Scheduled", sched], ["Current pace" + (habit ? " (+" + money(habit) + ")" : ""), pace], ["Your plan", mine]];
+
+  return e(Fragment, null,
+    e(PanelHead, { title: "Payoff plan", right: e(Btn, { onClick: storePlan }, "Save plan") }),
+    e("div", { className: "g-2", style: { gridTemplateColumns: "minmax(0,.85fr) minmax(0,1.15fr)" } },
+      e("div", { style: Object.assign({}, S.card, { padding: 18, display: "grid", gap: 14, alignContent: "start" }) },
+        e("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } }, quick.map(([t, q]) => e(Btn, { key: t, small: true, kind: "ghost", onClick: () => { if (q.e) setExtra(String(q.e)); if (q.b) setBiweekly(true); } }, t)),
+          e(Btn, { small: true, kind: "link", onClick: () => { setExtra("0"); setBiweekly(false); setAnnual(""); setLump(""); } }, "Clear")),
+        lbl("Extra principal every month", moneyInput(extra, setExtra, "Extra principal every month"), habit ? "You've been paying " + money(habit) + " extra a month." : null),
+        e("label", { style: { display: "flex", gap: 10, alignItems: "flex-start", cursor: "pointer" } },
+          e("input", { type: "checkbox", checked: biweekly, onChange: ev => setBiweekly(ev.target.checked), style: { width: 18, height: 18, marginTop: 1, accentColor: "var(--red)" } }),
+          e("span", null, e("span", { style: { fontWeight: 700, fontSize: 14 } }, "Biweekly payments"), e("span", { style: Object.assign({}, S.small, { display: "block", marginTop: 2 }) }, "Half a payment every two weeks adds one extra payment a year, about " + money(pi / 12) + "/mo."))),
+        e("div", { style: { display: "grid", gridTemplateColumns: "1fr 110px", gap: 10, alignItems: "end" } },
+          lbl("Yearly lump sum", moneyInput(annual, setAnnual, "Yearly lump sum")),
+          lbl("Paid in", e("select", { value: annualMonth, onChange: ev => setAnnualMonth(ev.target.value), style: S.input }, months.map((m, i) => e("option", { key: m, value: String(i + 1) }, m))))),
+        lbl("One-time payment now", moneyInput(lump, setLump, "One-time payment now"), "A bonus, savings or sale proceeds applied to the next payment."),
+        base.resetYm ? lbl("Rate after " + ymLabel(base.resetYm, true), e("input", { value: resetRate, onChange: ev => setResetRate(ev.target.value.replace(/[^\d.]/g, "")), inputMode: "decimal", style: S.input, "aria-label": "Rate after reset" }), "Your " + rate + "% is fixed until then. Try a higher rate to see the risk.") : null,
+        e("div", { style: { borderTop: "1px solid var(--line)", paddingTop: 14 } },
+          lbl("Debt-free by the end of", e("input", { value: goal, onChange: ev => setGoal(ev.target.value.replace(/\D/g, "").slice(0, 4)), inputMode: "numeric", placeholder: "e.g. 2040", style: S.input, "aria-label": "Goal year" })),
+          need != null ? e("div", { style: { marginTop: 10, fontSize: 13.5, lineHeight: 1.45 } },
+            need === -1 ? "That year is too soon to reach with monthly extra payments alone."
+              : need === 0 ? "Your plan already gets you there without more monthly extra."
+              : e(Fragment, null, "You'd need ", e("b", { className: "num" }, money(need) + "/mo"), " extra" + (plan.biweekly || plan.annual || plan.lump ? " with the rest of your plan" : "") + ". ",
+                  e(Btn, { kind: "link", small: true, style: { padding: 0 }, onClick: () => setExtra(String(need)) }, "Use this"))) : null)),
+      e("div", null,
+        e("div", { className: "grid", style: { gridTemplateColumns: "repeat(auto-fit,minmax(150px,1fr))", marginBottom: 14 } },
+          e(Kpi, { label: "Debt-free", value: ymLabel(mine.payoffYm, true), sub: "Scheduled " + ymLabel(sched.payoffYm, true) }),
+          e(Kpi, { label: "Time saved", value: savedM > 0 ? durationText(savedM) : "None" }),
+          e(Kpi, { label: "Interest saved", value: money(savedInt), sub: "vs. scheduled payments" }),
+          e(Kpi, { label: "Monthly outlay", value: money(mine.outlay), sub: "P&I " + money(pi) + " + extra" })),
+        e("div", { style: Object.assign({}, S.card, { overflowX: "auto" }) },
+          e("table", { style: { width: "100%", borderCollapse: "collapse", fontSize: 13.5, minWidth: 420 } },
+            e("thead", null, e("tr", null, e("th", { style: { textAlign: "left", padding: "10px 14px", fontSize: 12, color: "var(--muted)", fontWeight: 600, borderBottom: "1px solid var(--line)" } }, ""),
+              cols.map(([t], i) => e("th", { key: t, style: { textAlign: "right", padding: "10px 14px", fontSize: 12, color: i === 2 ? "var(--red)" : "var(--muted)", fontWeight: i === 2 ? 800 : 600, borderBottom: "1px solid var(--line)" } }, t)))),
+            e("tbody", null, cmpRows.map(([k, f]) => e("tr", { key: k },
+              e("td", { style: { padding: "9px 14px", color: "var(--muted)", borderBottom: "1px solid var(--line)" } }, k),
+              cols.map(([t, sim], i) => e("td", { key: t, className: "num", style: { textAlign: "right", padding: "9px 14px", fontWeight: i === 2 ? 800 : 600, borderBottom: "1px solid var(--line)", whiteSpace: "nowrap" } }, f(sim)))))))))),
+
+    e("div", { style: Object.assign({}, S.card, { padding: "16px 18px", marginTop: 18 }) },
+      e("div", { style: { fontWeight: 800, marginBottom: 10 } }, "Loan balance over time"),
+      e(LineChart, { labels, ariaLabel: "Loan balance under the scheduled payments, your current pace and your plan", series: [
+        { name: "Scheduled", color: C.sched, dash: "6 5", values: pad0(sched.bals), labelIdx: sched.bals.length - 1 },
+        { name: "Current pace", color: C.pace, values: pad0(pace.bals), labelIdx: pace.bals.length - 1 },
+        { name: "Your plan", color: C.mine, w: 2.5, values: pad0(mine.bals), labelIdx: mine.bals.length - 1 }] })),
+
+    e("div", { style: { marginTop: 26 } },
+      e(PanelHead, { title: "Home equity" }),
+      e("div", { className: "g-2", style: { gridTemplateColumns: "minmax(0,.85fr) minmax(0,1.15fr)" } },
+        e("div", { style: Object.assign({}, S.card, { padding: 18, display: "grid", gap: 14, alignContent: "start" }) },
+          lbl("Home value today", moneyInput(value, setValue, "Home value today"), "Your best estimate, e.g. from a recent appraisal or comparable sales."),
+          lbl("Yearly appreciation (%)", e("input", { value: growth, onChange: ev => setGrowth(ev.target.value.replace(/[^\d.-]/g, "")), inputMode: "decimal", style: S.input, "aria-label": "Yearly appreciation" }), "Used only for the projection. Save plan keeps both numbers."),
+          V && base.resetYm ? e("div", { style: { borderTop: "1px solid var(--line)", paddingTop: 4 } },
+            e(KV, { k: "Equity at rate reset, your plan", v: money(eqAt(mine, base.resetYm)) }),
+            e(KV, { k: "Equity at rate reset, current pace", v: money(eqAt(pace, base.resetYm)) })) : null),
+        V ? e("div", { style: { display: "grid", gap: 14, alignContent: "start" } },
+          e("div", { className: "grid", style: { gridTemplateColumns: "repeat(auto-fit,minmax(150px,1fr))" } },
+            e(Kpi, { label: "Equity today", value: money(V - an.balance), sub: (Math.round(an.balance / V * 1000) / 10) + "% loan-to-value" }),
+            e(Kpi, { label: "Equity in 10 years", value: money(eqAt(mine, tenYm)), sub: money(eqAt(mine, tenYm) - eqAt(pace, tenYm)) + " more than current pace" }),
+            e(Kpi, { label: "Debt-free equity", value: money(valAt(Math.max(0, ymDiff(labels[0], mine.payoffYm) + 1))), sub: "Home value in " + ymLabel(mine.payoffYm, true) })))
+          : e(Empty, { title: "Enter your home's value", text: "Add an estimated value to see your equity today and how fast it grows under each plan." }))),
+    V ? e("div", { style: Object.assign({}, S.card, { padding: "16px 18px", marginTop: 14 }) },
+          e("div", { style: { fontWeight: 800, marginBottom: 10 } }, "Projected equity"),
+          e(LineChart, { labels, ariaLabel: "Projected home value and equity under your plan and your current pace", series: [
+            { name: "Home value", color: C.sched, dash: "6 5", values: labels.map((_, i) => round2(valAt(i))), labelIdx: Math.round(N * 0.06) },
+            { name: "Equity, current pace", color: C.pace, values: eqPace, labelIdx: gapIdx, pos: "below" },
+            { name: "Equity, your plan", color: C.mine, w: 2.5, values: eqPlan, labelIdx: Math.round(Math.max(1, mine.months) * 0.55) }] })) : null,
+    e("div", { style: Object.assign({}, S.small, { marginTop: 12, lineHeight: 1.5 }) },
+      "Starts from your " + money(an.balance, true) + " balance with the " + ymLabel(startYm) + " payment. " + (base.resetYm ? "At " + ymLabel(base.resetYm) + " the payment is recalculated at the rate you enter; if that comes out lower, the plan assumes you keep paying today's amount. " : "") + "Every extra dollar toward principal saves interest at your loan rate. Escrow for taxes and insurance isn't included. Estimates only, so check big decisions with your lender."));
+}
+
 function HomeView() {
   const app = useApp(); const db = app.db;
   const home = homeOf(db);
@@ -1282,7 +1485,7 @@ function HomeView() {
     e(Empty, { title: "Set up your home", text: "Add your address and mortgage details, then import your lender's transaction history to see principal, interest and escrow for every year.",
       action: e(Btn, { onClick: () => app.openForm("home", null, { estateId: HOME }) }, "Set up your home") }));
   const n = (coll, f) => db[coll].filter(x => x.estateId === HOME && (!f || f(x))).length || null;
-  const tabs = [["overview", "Overview"], ["mortgage", "Mortgage"], ["expenses", "Expenses"], ["maintenance", "Maintenance", n("maintenance", m => m.status !== "Completed")], ["tasks", "Tasks", n("tasks", t => t.status !== "Done")], ["documents", "Documents", n("documents")]];
+  const tabs = [["overview", "Overview"], ["mortgage", "Mortgage"], ["plan", "Payoff plan"], ["expenses", "Expenses"], ["maintenance", "Maintenance", n("maintenance", m => m.status !== "Completed")], ["tasks", "Tasks", n("tasks", t => t.status !== "Done")], ["documents", "Documents", n("documents")]];
   const specs = [home.type, home.beds ? home.beds + " bd" : null, home.baths ? home.baths + " ba" : null, home.sqft ? Number(home.sqft).toLocaleString() + " sqft" : null].filter(Boolean).join(", ");
   return e("div", { className: "wrap" },
     e("div", { style: { background: "var(--chrome)", color: "#fff", borderRadius: 10, padding: "20px 22px 18px", borderBottom: "5px solid var(--red)", marginBottom: 18, display: "flex", justifyContent: "space-between", alignItems: "flex-end", gap: 14, flexWrap: "wrap" } },
@@ -1293,6 +1496,7 @@ function HomeView() {
       e(Btn, { small: true, kind: "ghost", style: { color: "#fff", borderColor: "#3a3a3d" }, onClick: () => app.openForm("home", home) }, "Edit home")),
     e(Tabs, { tabs, active: tab, onChange: t => app.go({ view: "home", tab: t }) }),
     tab === "mortgage" ? e(MortgagePanel, { home })
+      : tab === "plan" ? e(PayoffPlanner, { home })
       : tab === "expenses" ? e(ExpensesPanel, { estateId: HOME })
       : tab === "maintenance" ? e(MaintenancePanel, { estate: { id: HOME, name: CONFIG.homeLabel } })
       : tab === "tasks" ? e(TasksPanel, { estateId: HOME })
