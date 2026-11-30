@@ -115,6 +115,7 @@ const CONFIG = {
   // ── Backend ──
   // Cloudflare Worker URL (required) — e.g. "https://unl-rentals.yourname.workers.dev/"
   apiUrl: "https://unl-holdings.weblinallc.workers.dev/",
+  xlsxLib: "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js",   // loaded only when importing an Excel file
 
   // ── Defaults ──
   defaultState: "Virginia",
@@ -134,9 +135,9 @@ const CONFIG = {
 
   // ── Personal home expenses (mortgage and HOA are tracked on their own) ──
   homeExpenseCategories: [
-    "Utilities", "Internet & Phone", "Repairs & Maintenance", "Home Improvements", "Appliances & Furniture",
-    "Landscaping & Yard", "Cleaning", "Pest Control", "Security", "Property Tax (not escrowed)",
-    "Insurance (not escrowed)", "Other",
+    "Electric", "Gas", "Water & Sewer", "Trash & Recycling", "Internet & Phone", "Pest Control",
+    "Repairs & Maintenance", "Home Improvements", "Appliances & Furniture", "Landscaping & Yard", "Cleaning",
+    "Security", "Property Tax (not escrowed)", "Insurance (not escrowed)", "Other",
   ],
 
   // ── Tasks ──
@@ -855,6 +856,7 @@ function ExpensesPanel({ estateId }) {
   const [cat, setCat] = useState("");
   const [prop, setProp] = useState("");
   const holding = estateId === HOLDING || estateId === HOME;
+  const [importing, setImporting] = useState(false);
   const catList = estateId === HOME ? CONFIG.homeExpenseCategories : CONFIG.expenseCategories;
   const all = db.expenses.filter(x => x.estateId === estateId);
   const years = Array.from(new Set(all.map(x => d10(x.date).slice(0, 4)).concat([today().slice(0, 4)]))).filter(Boolean).sort().reverse();
@@ -864,7 +866,10 @@ function ExpensesPanel({ estateId }) {
   const cats = Object.keys(byCat).sort((a, b) => byCat[b] - byCat[a]).slice(0, 6);
   const props = db.properties.filter(p => p.estateId === estateId);
   return e(Fragment, null,
-    e(PanelHead, { title: "Expenses", right: e(Btn, { onClick: () => app.openForm("expense", null, { estateId }) }, "Add expense") }),
+    e(PanelHead, { title: "Expenses", right: e(Fragment, null,
+      estateId === HOME ? e(Btn, { kind: "ghost", onClick: () => setImporting(true) }, "Import bills") : null,
+      e(Btn, { onClick: () => app.openForm("expense", null, { estateId }) }, "Add expense")) }),
+    importing ? e(BillImportModal, { onClose: () => setImporting(false) }) : null,
     e("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 14 } },
       e(FilterSelect, { value: yr, onChange: setYr, options: years.concat([{ value: "all", label: "All years" }]) }),
       e(FilterSelect, { value: cat, onChange: setCat, options: catList, all: "All categories" }),
@@ -1021,7 +1026,7 @@ const homeOf = db => db.properties.find(p => p.estateId === HOME);
 function toIso(s) {
   s = String(s || "").trim();
   let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/); if (m) return m[0];
-  m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/); if (!m) return "";
+  m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})(?:\s.*)?$/); if (!m) return "";
   let y = +m[3]; if (y < 100) y += 2000;
   return y + "-" + pad(+m[1]) + "-" + pad(+m[2]);
 }
@@ -1476,6 +1481,240 @@ function PayoffPlanner({ home }) {
       "Starts from your " + money(an.balance, true) + " balance with the " + ymLabel(startYm) + " payment. " + (base.resetYm ? "At " + ymLabel(base.resetYm) + " the payment is recalculated at the rate you enter; if that comes out lower, the plan assumes you keep paying today's amount. " : "") + "Every extra dollar toward principal saves interest at your loan rate. Escrow for taxes and insurance isn't included. Estimates only, so check big decisions with your lender."));
 }
 
+/* ── Bill import (CSV / Excel payment histories) ── */
+const parseAmt = v => { if (typeof v === "number") return v; const s = String(v == null ? "" : v).trim(); const neg = /^\(.*\)$/.test(s) || /-/.test(s); const n = parseFloat(s.replace(/[^\d.]/g, "")); return isNaN(n) ? NaN : (neg ? -n : n); };
+const cents = a => String(Math.round(Math.abs(a) * 100));
+const slug = s => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+let xlsxLoading = null;
+function loadXlsx() {
+  if (window.XLSX) return Promise.resolve(window.XLSX);
+  return xlsxLoading || (xlsxLoading = new Promise((ok, fail) => {
+    const sc = document.createElement("script"); sc.src = CONFIG.xlsxLib; sc.onload = () => ok(window.XLSX); sc.onerror = () => { xlsxLoading = null; fail(new Error("Couldn't load the Excel reader. Check your connection and try again.")); };
+    document.head.appendChild(sc);
+  }));
+}
+async function readSheets(file) {
+  if (/\.xlsx?$/i.test(file.name)) {
+    const X = await loadXlsx();
+    const wb = X.read(await file.arrayBuffer(), { type: "array" });
+    return wb.SheetNames.map(n => ({ name: n, rows: X.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: "" }).map(r => r.map(c => typeof c === "number" && c > 20000 && c < 80000 && Number.isInteger(c) ? serialIso(X, c) : c)) }));
+  }
+  return [{ name: file.name, rows: parseCsv(String(await file.text()).replace(/^﻿/, "")) }];
+}
+function serialIso(X, n) { const d = X.SSF.parse_date_code(n); return d ? d.y + "-" + pad(d.m) + "-" + pad(d.d) : n; }
+// Returns { source, category, vendor, rows:[{id,date,amount,description,notes}], skipped:[text] }
+function detectBills(sheets, fileName) {
+  const H = r => (r || []).map(x => String(x).trim().toLowerCase());
+  for (const sh of sheets) {
+    const h = H(sh.rows[0]), body = sh.rows.slice(1).filter(r => r.some(c => String(c).trim() !== ""));
+    const ix = n => h.indexOf(n);
+    // Paymentus-style utility payment report (county water)
+    if (ix("confirmation number") > -1 && ix("payment amount") > -1) {
+      const iC = ix("confirmation number"), iA = ix("payment amount"), iD = ix("payment date/time"), iS = ix("status"), iAc = ix("account - customer number");
+      const dated = body.map(r => ({ r, d: toIso(r[iD]) })).filter(x => x.d).sort((a, b) => b.d.localeCompare(a.d));
+      const acct = iAc > -1 && dated.length ? String(dated[0].r[iAc]) : null;
+      const rows = [], skipped = []; let old = 0, oldMin = "", oldMax = "";
+      dated.forEach(({ r, d }) => {
+        const a = parseAmt(r[iA]);
+        if (acct && String(r[iAc]) !== acct) { old++; oldMin = !oldMin || d < oldMin ? d : oldMin; oldMax = d > oldMax ? d : oldMax; return; }
+        if ((iS > -1 && String(r[iS]).trim() !== "Accepted") || !(a > 0)) { skipped.push(fmtDate(d) + " " + money(a, true) + " (" + (a < 0 ? "reversal" : String(r[iS]).toLowerCase()) + ")"); return; }
+        rows.push({ id: "hb-water-" + String(r[iC]).trim(), date: d, amount: a, description: "Water & sewer bill", notes: "Confirmation " + String(r[iC]).trim() });
+      });
+      if (old) skipped.unshift(plural(old, "payment") + " from another account number (" + fmtDate(oldMin) + " to " + fmtDate(oldMax) + "), likely a previous address");
+      return { source: "Water & sewer payment report", category: "Water & Sewer", vendor: "Chesterfield County Utilities", rows, skipped };
+    }
+    // Dominion Energy bill history
+    if (ix("statement due") > -1 && ix("current charges") > -1) {
+      const iS = ix("statement due"), iDue = ix("due date"), iDays = ix("billing days"), iC = ix("current charges"), iB = ix("total account balance");
+      const rows = body.map(r => {
+        const d = toIso(r[iS]); if (!d) return null;
+        let a = parseAmt(r[iC]); const est = isNaN(a); if (est) a = parseAmt(r[iB]);
+        if (!(a > 0)) return null;
+        return { id: "hb-elec-" + d.replace(/-/g, ""), date: d, amount: a, description: "Electric bill" + (r[iDays] ? ", " + r[iDays] + " days" : ""), notes: (toIso(r[iDue]) ? "Due " + fmtDate(toIso(r[iDue])) : "") + (est ? "; current charges not shown on this statement, total balance used" : "") };
+      }).filter(Boolean);
+      return { source: "Dominion Energy bill history", category: "Electric", vendor: "Dominion Energy", rows, skipped: [] };
+    }
+  }
+  // Generic: a Date column and an Amount column (autopay histories like Columbia Gas)
+  const sh = sheets[0], h = H(sh.rows[0]);
+  const iD = h.findIndex(x => /date/.test(x)), iA = h.findIndex(x => /^amount$|payment|charge|total/.test(x)), iDesc = h.findIndex(x => /description|memo|details/.test(x));
+  if (iD < 0 || iA < 0) throw new Error("Couldn't find a date and an amount column in that file.");
+  const isGas = h.join("|") === "transaction date|type|description|amount" || /gas|columbia/i.test(fileName);
+  const rows = sh.rows.slice(1).map(r => {
+    const d = toIso(r[iD]), a = Math.abs(parseAmt(r[iA])); if (!d || !(a > 0)) return null;
+    return { id: "", date: d, amount: round2(a), description: iDesc > -1 && String(r[iDesc]).trim() ? String(r[iDesc]).trim() : "", notes: "" };
+  }).filter(Boolean);
+  return { source: isGas ? "Gas autopay history" : "Payment history", category: isGas ? "Gas" : "", vendor: isGas ? "Columbia Gas of Virginia" : "", rows, skipped: [], generic: true };
+}
+async function saveMany(app, coll, recs, onProgress) {
+  let i = 0, done = 0;
+  const worker = async () => { while (i < recs.length) { const r = recs[i++]; await app.save(coll, r); done++; onProgress(done); } };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+}
+
+function BillImportModal({ onClose }) {
+  const app = useApp();
+  const [res, setRes] = useState(null);
+  const [err, setErr] = useState("");
+  const [cat, setCat] = useState("");
+  const [vendor, setVendor] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(0);
+  const fileRef = useRef(null);
+  const pick = async ev => {
+    const f = ev.target.files && ev.target.files[0]; ev.target.value = ""; if (!f) return;
+    setErr(""); setRes(null);
+    try { const r = detectBills(await readSheets(f), f.name); if (!r.rows.length) throw new Error("No payments found in that file."); setRes(r); setCat(r.category); setVendor(r.vendor); }
+    catch (e2) { setErr(e2.message); }
+  };
+  const idFor = r => r.id || ("hb-" + (slug(cat) || "bill") + "-" + r.date.replace(/-/g, "") + "-" + cents(r.amount));
+  const existing = {}; app.db.expenses.forEach(x => { existing[x.id] = 1; });
+  const fresh = res ? res.rows.filter(r => !existing[idFor(r)]) : [];
+  const run = async () => {
+    if (!cat) { setErr("Choose a category."); return; }
+    setBusy(true); setDone(0);
+    const now = new Date().toISOString();
+    const recs = fresh.map(r => ({ id: idFor(r), estateId: HOME, date: r.date, amount: String(r.amount), category: cat, vendor, description: r.description || (cat + " bill"), notes: r.notes, createdAt: now }));
+    await saveMany(app, "expenses", recs, setDone);
+    app.toast("Imported " + plural(recs.length, "bill")); onClose();
+  };
+  const dates = res ? res.rows.map(r => r.date).sort() : [];
+  return e(Modal, {
+    title: "Import bills", onClose: busy ? () => {} : onClose,
+    footer: e(Fragment, null,
+      err ? e("div", { style: { color: "var(--red)", fontWeight: 700, fontSize: 13, marginRight: "auto", alignSelf: "center" } }, err) : null,
+      busy ? e("div", { style: { marginRight: "auto", alignSelf: "center", fontSize: 13.5, fontWeight: 700 } }, "Saving " + done + " of " + fresh.length + "…") : null,
+      e(Btn, { kind: "ghost", onClick: onClose, disabled: busy }, "Cancel"),
+      e(Btn, { onClick: run, disabled: busy || !res || !fresh.length }, fresh.length ? "Import " + plural(fresh.length, "bill") : "Import")),
+  },
+    e("input", { ref: fileRef, type: "file", accept: ".csv,.xlsx,.xls,text/csv", style: { display: "none" }, onChange: pick }),
+    !res ? e("div", null,
+      e("p", { style: { marginTop: 0, lineHeight: 1.5, fontSize: 14 } }, "Upload a payment or billing history exported from your utility's website (CSV or Excel). Water, Dominion Energy and gas autopay files are recognized automatically; other files need a date and an amount column."),
+      e(Btn, { onClick: () => fileRef.current && fileRef.current.click() }, "Choose file"))
+    : e("div", { style: { display: "grid", gap: 14 } },
+      e("div", { style: { fontWeight: 800 } }, res.source),
+      e("div", { className: "grid", style: { gridTemplateColumns: "repeat(auto-fit,minmax(130px,1fr))", gap: 10 } },
+        e(Fact, { label: "Bills in file", value: res.rows.length }), e(Fact, { label: "New", value: fresh.length }),
+        e(Fact, { label: "Dates", value: fmtDate(dates[0]) + " – " + fmtDate(dates[dates.length - 1]) }), e(Fact, { label: "New total", value: money(sum(fresh, r => r.amount), true) })),
+      e("div", { className: "fgrid" },
+        e("div", null, e("label", { style: S.label, htmlFor: "bi-cat" }, "Category *"),
+          e("select", { id: "bi-cat", value: cat, onChange: ev => setCat(ev.target.value), style: S.input }, e("option", { value: "" }, "Select…"), CONFIG.homeExpenseCategories.map(c => e("option", { key: c, value: c }, c)))),
+        e("div", null, e("label", { style: S.label, htmlFor: "bi-vendor" }, "Vendor"), e("input", { id: "bi-vendor", value: vendor, onChange: ev => setVendor(ev.target.value), style: S.input }))),
+      res.rows.length > fresh.length ? e("div", { style: S.small }, plural(res.rows.length - fresh.length, "bill") + " already imported will be skipped.") : null,
+      res.skipped.length ? e("div", { style: Object.assign({}, S.small, { lineHeight: 1.5 }) }, e("b", null, "Left out: "), res.skipped.join("; ") + ".") : null,
+      e(Btn, { kind: "link", small: true, style: { justifySelf: "start", padding: 0 }, onClick: () => fileRef.current && fileRef.current.click() }, "Choose a different file")));
+}
+
+/* ── Spending dashboard ── */
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function homeSpendRecords(db, home) {
+  const out = db.expenses.filter(x => x.estateId === HOME && d10(x.date)).map(x => ({ date: d10(x.date), amount: num(x.amount), category: x.category || "Other" }));
+  const rows = hoaRows(home), cur = today().slice(0, 4), curM = +today().slice(5, 7);
+  if (rows.length) {
+    const first = +rows[rows.length - 1].year;
+    for (let y = first; y <= +cur; y++) {
+      const h = hoaForYear(home, String(y)); if (!h.amount) continue;
+      const per = HOA_PERIODS[h.per] || 4, months = per === 12 ? [1,2,3,4,5,6,7,8,9,10,11,12] : per === 4 ? [1,4,7,10] : per === 2 ? [1,7] : [1];
+      months.forEach(m => { if (String(y) < cur || m <= curM) out.push({ date: y + "-" + pad(m) + "-01", amount: h.amount, category: "HOA Dues" }); });
+    }
+  }
+  return out;
+}
+
+function MonthBars({ cur, prev, curLabel, prevLabel, ariaLabel }) {
+  const [W, setW] = useState(700); const [hi, setHi] = useState(null);
+  const ref = useRef(null);
+  useEffect(() => { const el = ref.current; if (!el || typeof ResizeObserver === "undefined") return; const ro = new ResizeObserver(es => { const w = Math.round(es[0].contentRect.width); if (w > 0) setW(w); }); ro.observe(el); return () => ro.disconnect(); }, []);
+  const H = W < 520 ? 200 : 230, L = 46, R = 6, T = 10, B = 24;
+  const max = niceMax(Math.max(1, ...cur.map(v => v || 0), ...prev.map(v => v || 0)));
+  const band = (W - L - R) / 12, gap = 2, bw = Math.max(3, Math.min(20, (band - 8) / 2 - gap));
+  const y = v => T + (1 - v / max) * (H - T - B);
+  const bar = (x, v, fill) => { if (!v) return null; const top = y(v), base = H - B, h = base - top, r = Math.min(4, bw / 2, h);
+    return e("path", { d: "M" + x + " " + base + "V" + (top + r) + "Q" + x + " " + top + " " + (x + r) + " " + top + "H" + (x + bw - r) + "Q" + (x + bw) + " " + top + " " + (x + bw) + " " + (top + r) + "V" + base + "Z", fill }); };
+  return e("div", { ref, style: { position: "relative" }, onMouseLeave: () => setHi(null) },
+    e("div", { style: { display: "flex", gap: 16, flexWrap: "wrap", fontSize: 12.5, color: "var(--muted)", marginBottom: 6 } },
+      [[curLabel, "var(--red)"], [prevLabel, "var(--muted)"]].map(([t, c]) => e("span", { key: t, style: { display: "inline-flex", alignItems: "center", gap: 6 } }, e("span", { style: { width: 10, height: 10, borderRadius: 2, background: c, display: "inline-block" } }), t))),
+    e("svg", { width: W, height: H, viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": ariaLabel, style: { display: "block" } },
+      [0, .5, 1].map(f => e("g", { key: f }, e("line", { x1: L, x2: W - R, y1: y(f * max), y2: y(f * max), stroke: "var(--line)" }), e("text", { x: L - 8, y: y(f * max) + 4, textAnchor: "end", fontSize: 11, fill: "var(--muted)" }, f ? "$" + Math.round(f * max).toLocaleString() : "$0"))),
+      MONTHS.map((m, i) => { const cx = L + band * (i + .5);
+        return e("g", { key: m },
+          hi === i ? e("rect", { x: L + band * i, y: T, width: band, height: H - T - B, fill: "var(--field)" }) : null,
+          bar(cx - bw - gap / 2, prev[i], "var(--muted)"), bar(cx + gap / 2, cur[i], "var(--red)"),
+          e("text", { x: cx, y: H - 7, textAnchor: "middle", fontSize: 11, fill: "var(--muted)" }, W < 520 ? m[0] : m),
+          e("rect", { x: L + band * i, y: T, width: band, height: H - T - B + B, fill: "transparent", onMouseEnter: () => setHi(i), onClick: () => setHi(i) })); })),
+    hi != null ? e("div", { style: { position: "absolute", top: 26, left: hi > 6 ? "auto" : ((L + band * (hi + 1)) / W * 100 + 1) + "%", right: hi > 6 ? ((W - L - band * hi) / W * 100 + 1) + "%" : "auto", background: "var(--card)", border: "1px solid var(--line)", borderRadius: 8, padding: "8px 10px", fontSize: 12.5, boxShadow: "0 8px 24px rgba(0,0,0,.12)", pointerEvents: "none", whiteSpace: "nowrap" } },
+      e("div", { style: { fontWeight: 800, marginBottom: 4 } }, MONTHS[hi]),
+      [[curLabel, cur[hi]], [prevLabel, prev[hi]]].map(([t, v]) => e("div", { key: t, style: { display: "flex", gap: 12, justifyContent: "space-between" } }, e("span", { style: { color: "var(--muted)" } }, t), e("span", { className: "num", style: { fontWeight: 700 } }, v == null ? "—" : money(v, true))))) : null);
+}
+
+function SpendingDashboard({ home }) {
+  const app = useApp(); const db = app.db;
+  const recs = homeSpendRecords(db, home);
+  const curY = today().slice(0, 4), curM = +today().slice(5, 7);
+  const years = Array.from(new Set(recs.map(r => r.date.slice(0, 4)).concat([curY]))).sort().reverse();
+  const [yr, setYr] = useState(curY);
+  const [cat, setCat] = useState("");
+  const [showImport, setShowImport] = useState(false);
+  const cutoff = yr === curY ? curM : 12;
+  const prevY = String(+yr - 1);
+  const inYr = (r, y, upTo) => r.date.slice(0, 4) === y && +r.date.slice(5, 7) <= (upTo || 12);
+  const totals = {}; recs.forEach(r => { const y = r.date.slice(0, 4); (totals[r.category] = totals[r.category] || {})[y] = (totals[r.category][y] || 0) + r.amount; });
+  const cats = Object.keys(totals).sort((a, b) => sum(Object.values(totals[b]), v => v) - sum(Object.values(totals[a]), v => v));
+  const tot = sum(recs.filter(r => inYr(r, yr, cutoff)), r => r.amount);
+  const prevSame = sum(recs.filter(r => inYr(r, prevY, cutoff)), r => r.amount);
+  const change = prevSame ? (tot - prevSame) / prevSame * 100 : null;
+  const top = cats.map(c => [c, sum(recs.filter(r => r.category === c && inYr(r, yr, cutoff)), r => r.amount)]).sort((a, b) => b[1] - a[1])[0];
+  const partial = yr === curY && curM < 12;
+  const thru = partial ? " through " + MONTHS[curM - 1] : "";
+  const monthly = y => MONTHS.map((_, i) => { if (y === curY && i + 1 > curM) return null; const v = sum(recs.filter(r => r.date.slice(0, 7) === y + "-" + pad(i + 1) && (!cat || r.category === cat)), r => r.amount); return round2(v); });
+  const pct = v => (v > 0 ? "+" : "") + Math.round(v) + "%";
+  const chronYears = years.slice().reverse();
+  if (!recs.length) return e(Fragment, null,
+    e(PanelHead, { title: "Spending" }),
+    e(Empty, { title: "No bills yet", text: "Import payment histories from your utilities, or add expenses on the Expenses tab, to see where your money goes each year.", action: e(Btn, { onClick: () => setShowImport(true) }, "Import bills") }),
+    showImport ? e(BillImportModal, { onClose: () => setShowImport(false) }) : null);
+  return e(Fragment, null,
+    e(PanelHead, { title: "Spending", right: e(Fragment, null, e(YearPick, { years, value: yr, onChange: setYr }), e(Btn, { onClick: () => setShowImport(true) }, "Import bills")) }),
+    e("div", { className: "grid g-kpi" },
+      e(Kpi, { label: yr + " bills & home costs", value: money(tot), sub: (partial ? "January" + thru : "Full year") + ". Excludes mortgage" }),
+      e(Kpi, { label: "Monthly average", value: money(tot / cutoff) }),
+      e(Kpi, { label: "vs " + prevY, value: change == null ? "—" : pct(change), sub: prevSame ? money(prevSame) + " in the same months of " + prevY : "No " + prevY + " data" }),
+      e(Kpi, { label: "Largest category", value: top && top[1] ? top[0] : "—", sub: top && top[1] ? money(top[1]) + (tot ? ", " + Math.round(top[1] / tot * 100) + "% of " + yr : "") : null })),
+    e("div", { style: { fontWeight: 800, margin: "4px 0 10px" } }, "By category, year over year"),
+    e("div", { className: "grid", style: { gridTemplateColumns: "repeat(auto-fill,minmax(230px,1fr))", marginBottom: 22 } },
+      cats.map(c => {
+        const vals = chronYears.map(y => totals[c][y] || 0), mx = Math.max(1, ...vals);
+        const now = sum(recs.filter(r => r.category === c && inYr(r, yr, cutoff)), r => r.amount);
+        const before = sum(recs.filter(r => r.category === c && inYr(r, prevY, cutoff)), r => r.amount);
+        return e("div", { key: c, role: "button", tabIndex: 0, onClick: () => setCat(cat === c ? "" : c), onKeyDown: ev => { if (ev.key === "Enter") setCat(cat === c ? "" : c); },
+          style: Object.assign({}, S.card, { padding: "14px 16px", cursor: "pointer", borderColor: cat === c ? "var(--red)" : "var(--line)", boxShadow: cat === c ? "inset 0 0 0 1px var(--red)" : "none" }) },
+          e("div", { style: { display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline" } },
+            e("span", { style: { fontWeight: 800, fontSize: 14 } }, c),
+            e("span", { className: "num", style: { fontSize: 12.5, color: "var(--muted)", fontWeight: 600 } }, before ? pct((now - before) / before * 100) + " vs " + prevY : "")),
+          e("div", { className: "num cond", style: { fontSize: 26, fontWeight: 800, margin: "2px 0 10px" } }, money(now)),
+          e("div", { style: { display: "flex", alignItems: "flex-end", gap: 6, height: 54 } }, chronYears.map((y, i) => e("div", { key: y, title: y + ": " + money(vals[i], true) + (y === curY && curM < 12 ? " (so far)" : ""), style: { flex: 1, display: "flex", flexDirection: "column", justifyContent: "flex-end", height: "100%" } },
+            e("div", { style: { height: Math.max(vals[i] ? 3 : 0, vals[i] / mx * 100) + "%", background: y === yr ? "var(--red)" : "var(--muted)", opacity: y === yr ? 1 : .35, borderRadius: "3px 3px 0 0" } })))),
+          e("div", { style: { display: "flex", gap: 6, marginTop: 4 } }, chronYears.map(y => e("div", { key: y, style: { flex: 1, textAlign: "center", fontSize: 10.5, color: y === yr ? "var(--ink)" : "var(--muted)", fontWeight: y === yr ? 800 : 500 } }, "'" + y.slice(2)))));
+      })),
+    e("div", { style: Object.assign({}, S.card, { padding: "16px 18px", marginBottom: 22 }) },
+      e("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 8 } },
+        e("div", { style: { fontWeight: 800 } }, "Month by month" + (cat ? ": " + cat : ", all bills")),
+        e(FilterSelect, { value: cat, onChange: setCat, options: cats, all: "All bills" })),
+      e(MonthBars, { cur: monthly(yr), prev: monthly(prevY), curLabel: yr, prevLabel: prevY, ariaLabel: "Monthly spending in " + yr + " compared with " + prevY })),
+    e("div", { style: { fontWeight: 800, margin: "4px 0 10px" } }, "Totals by year"),
+    e("div", { style: Object.assign({}, S.card, { overflowX: "auto" }) },
+      e("table", { style: { width: "100%", borderCollapse: "collapse", fontSize: 13.5, minWidth: 120 + chronYears.length * 90 } },
+        e("thead", null, e("tr", null, e("th", { style: { textAlign: "left", padding: "10px 14px", fontSize: 12, color: "var(--muted)", fontWeight: 600, borderBottom: "1px solid var(--line)" } }, "Category"),
+          years.map(y => e("th", { key: y, style: { textAlign: "right", padding: "10px 14px", fontSize: 12, color: y === yr ? "var(--red)" : "var(--muted)", fontWeight: y === yr ? 800 : 600, borderBottom: "1px solid var(--line)" } }, y + (y === curY && curM < 12 ? "*" : ""))))),
+        e("tbody", null,
+          cats.map(c => e("tr", { key: c }, e("td", { style: { padding: "9px 14px", borderBottom: "1px solid var(--line)" } }, c),
+            years.map(y => e("td", { key: y, className: "num", style: { textAlign: "right", padding: "9px 14px", borderBottom: "1px solid var(--line)", fontWeight: y === yr ? 700 : 400 } }, totals[c][y] ? money(totals[c][y]) : "—")))),
+          e("tr", null, e("td", { style: { padding: "10px 14px", fontWeight: 800 } }, "Total"),
+            years.map(y => e("td", { key: y, className: "num", style: { textAlign: "right", padding: "10px 14px", fontWeight: 800 } }, money(sum(cats, c => totals[c][y] || 0)))))))),
+    e("div", { style: Object.assign({}, S.small, { marginTop: 8, lineHeight: 1.45 }) }, (curM < 12 ? "* " + curY + " so far. Year-over-year changes compare the same months. " : "") + "HOA dues come from your HOA schedule; everything else from home expenses. Tap a category to filter the monthly chart."),
+    showImport ? e(BillImportModal, { onClose: () => setShowImport(false) }) : null);
+}
+
 function HomeView() {
   const app = useApp(); const db = app.db;
   const home = homeOf(db);
@@ -1485,7 +1724,7 @@ function HomeView() {
     e(Empty, { title: "Set up your home", text: "Add your address and mortgage details, then import your lender's transaction history to see principal, interest and escrow for every year.",
       action: e(Btn, { onClick: () => app.openForm("home", null, { estateId: HOME }) }, "Set up your home") }));
   const n = (coll, f) => db[coll].filter(x => x.estateId === HOME && (!f || f(x))).length || null;
-  const tabs = [["overview", "Overview"], ["mortgage", "Mortgage"], ["plan", "Payoff plan"], ["expenses", "Expenses"], ["maintenance", "Maintenance", n("maintenance", m => m.status !== "Completed")], ["tasks", "Tasks", n("tasks", t => t.status !== "Done")], ["documents", "Documents", n("documents")]];
+  const tabs = [["overview", "Overview"], ["mortgage", "Mortgage"], ["plan", "Payoff plan"], ["spending", "Spending"], ["expenses", "Expenses"], ["maintenance", "Maintenance", n("maintenance", m => m.status !== "Completed")], ["tasks", "Tasks", n("tasks", t => t.status !== "Done")], ["documents", "Documents", n("documents")]];
   const specs = [home.type, home.beds ? home.beds + " bd" : null, home.baths ? home.baths + " ba" : null, home.sqft ? Number(home.sqft).toLocaleString() + " sqft" : null].filter(Boolean).join(", ");
   return e("div", { className: "wrap" },
     e("div", { style: { background: "var(--chrome)", color: "#fff", borderRadius: 10, padding: "20px 22px 18px", borderBottom: "5px solid var(--red)", marginBottom: 18, display: "flex", justifyContent: "space-between", alignItems: "flex-end", gap: 14, flexWrap: "wrap" } },
@@ -1497,6 +1736,7 @@ function HomeView() {
     e(Tabs, { tabs, active: tab, onChange: t => app.go({ view: "home", tab: t }) }),
     tab === "mortgage" ? e(MortgagePanel, { home })
       : tab === "plan" ? e(PayoffPlanner, { home })
+      : tab === "spending" ? e(SpendingDashboard, { home })
       : tab === "expenses" ? e(ExpensesPanel, { estateId: HOME })
       : tab === "maintenance" ? e(MaintenancePanel, { estate: { id: HOME, name: CONFIG.homeLabel } })
       : tab === "tasks" ? e(TasksPanel, { estateId: HOME })
