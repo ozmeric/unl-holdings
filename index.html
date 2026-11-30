@@ -1546,10 +1546,17 @@ function detectBills(sheets, fileName) {
   }).filter(Boolean);
   return { source: isGas ? "Gas autopay history" : "Payment history", category: isGas ? "Gas" : "", vendor: isGas ? "Columbia Gas of Virginia" : "", rows, skipped: [], generic: true };
 }
+// One at a time with retries: the Sheet backend writes one row at a time, so parallel saves can time out.
 async function saveMany(app, coll, recs, onProgress) {
-  let i = 0, done = 0;
-  const worker = async () => { while (i < recs.length) { const r = recs[i++]; await app.save(coll, r); done++; onProgress(done); } };
-  await Promise.all([worker(), worker(), worker(), worker()]);
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  let done = 0, failed = 0;
+  for (const r of recs) {
+    let ok = false;
+    for (let a = 1; a <= 4 && !ok; a++) { try { await app.save(coll, r, { strict: true }); ok = true; } catch (err) { await wait(1500 * a); } }
+    if (ok) done++; else failed++;
+    onProgress(done + failed);
+  }
+  return { done, failed };
 }
 
 function BillImportModal({ onClose }) {
@@ -1575,15 +1582,15 @@ function BillImportModal({ onClose }) {
     setBusy(true); setDone(0);
     const now = new Date().toISOString();
     const recs = fresh.map(r => ({ id: idFor(r), estateId: HOME, date: r.date, amount: String(r.amount), category: cat, vendor, description: r.description || (cat + " bill"), notes: r.notes, createdAt: now }));
-    await saveMany(app, "expenses", recs, setDone);
-    app.toast("Imported " + plural(recs.length, "bill")); onClose();
+    const out = await saveMany(app, "expenses", recs, setDone);
+    app.toast(out.failed ? "Imported " + out.done + ", " + out.failed + " couldn't be saved. Import the file again to retry them." : "Imported " + plural(out.done, "bill"), !!out.failed); onClose();
   };
   const dates = res ? res.rows.map(r => r.date).sort() : [];
   return e(Modal, {
     title: "Import bills", onClose: busy ? () => {} : onClose,
     footer: e(Fragment, null,
       err ? e("div", { style: { color: "var(--red)", fontWeight: 700, fontSize: 13, marginRight: "auto", alignSelf: "center" } }, err) : null,
-      busy ? e("div", { style: { marginRight: "auto", alignSelf: "center", fontSize: 13.5, fontWeight: 700 } }, "Saving " + done + " of " + fresh.length + "…") : null,
+      busy ? e("div", { style: { marginRight: "auto", alignSelf: "center", fontSize: 13.5, fontWeight: 700 } }, "Saving " + done + " of " + fresh.length + "… keep this open") : null,
       e(Btn, { kind: "ghost", onClick: onClose, disabled: busy }, "Cancel"),
       e(Btn, { onClick: run, disabled: busy || !res || !fresh.length }, fresh.length ? "Import " + plural(fresh.length, "bill") : "Import")),
   },
@@ -2189,9 +2196,14 @@ function App() {
     setLoginBusy(false);
   };
 
-  const save = async (coll, rec) => {
+  const save = async (coll, rec, opts) => {
     const now = new Date().toISOString();
     const r = Object.assign({}, rec, { id: rec.id || uid(coll.slice(0, 4)), updatedAt: now }, rec.createdAt ? null : { createdAt: now });
+    if (opts && opts.strict) {   // bulk imports: show the row only once the Sheet has it; let the caller retry
+      await api(pin, "upsert", { collection: coll, record: r });
+      setDb(d => Object.assign({}, d, { [coll]: d[coll].some(x => x.id === r.id) ? d[coll].map(x => x.id === r.id ? r : x) : d[coll].concat([r]) }));
+      return r;
+    }
     setDb(d => Object.assign({}, d, { [coll]: d[coll].some(x => x.id === r.id) ? d[coll].map(x => x.id === r.id ? r : x) : d[coll].concat([r]) }));
     try { await api(pin, "upsert", { collection: coll, record: r }); } catch (err) { toast("Not saved to the Sheet: " + err.message, true); }
     return r;
