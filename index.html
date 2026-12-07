@@ -1202,6 +1202,63 @@ function HomeOverview({ home }) {
       e(HoaPanel, { home })));
 }
 
+const isManualTxn = t => /^man-/.test(String(t[0]));
+const TXN_KINDS = { payment: "Standard Mortgage Payment", extra: "Principal Payment", escrow: "Escrow Disbursement" };
+function MortgageTxnModal({ home, onClose }) {
+  const app = useApp();
+  const an = mortgageAnalysis(home);
+  const pi = num(home.piPayment), esc = num(home.escrowPayment), rate = num(home.interestRate) / 1200;
+  const prev = an.rows.length ? an.balance : (num(home.originalLoan) || null);
+  const lastPay = an.rows.filter(r => r.kind === "payment").pop();
+  const nextDue = lastPay ? ymShift(lastPay.date.slice(0, 7), 1) + "-01" : today();
+  const [kind, setKind] = useState("payment");
+  const [date, setDate] = useState(nextDue > today() ? today() : nextDue);
+  const [amount, setAmount] = useState(pi + esc ? String(round2(pi + esc)) : "");
+  const [bal, setBal] = useState("");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const a = num(amount);
+  const interest = prev != null && rate ? round2(prev * rate) : 0;
+  const calc = prev == null ? null : kind === "payment" ? round2(prev - (a - interest - esc)) : kind === "extra" ? round2(prev - a) : prev;
+  const pickKind = k => { setKind(k); setAmount(k === "payment" ? String(round2(pi + esc)) : ""); };
+  const submit = async () => {
+    if (!d10(date)) { setErr("Enter the date."); return; }
+    if (!(a > 0)) { setErr("Enter the amount."); return; }
+    const balance = bal !== "" ? num(bal) : calc;
+    if (balance == null) { setErr("Enter the balance after this payment (it's on your statement)."); return; }
+    if (an.lastDate && date < an.lastDate) { setErr("That's before your latest transaction (" + fmtDate(an.lastDate) + "). Import a CSV to fill in older history."); return; }
+    setBusy(true);
+    const t = ["man-" + date + "-" + Date.now().toString(36), date, TXN_KINDS[kind], kind === "escrow" ? -a : a, round2(balance)];
+    await app.save("properties", Object.assign({}, home, { mortgageTxns: JSON.stringify(sortTxns(jsonArr(home.mortgageTxns).concat([t]))) }));
+    app.toast(kind === "payment" ? "Payment added" : kind === "extra" ? "Extra principal added" : "Escrow disbursement added");
+    onClose();
+  };
+  const tabs = [["payment", "Monthly payment"], ["extra", "Extra principal"], ["escrow", "Escrow disbursement"]];
+  return e(Modal, {
+    title: "Add mortgage payment", onClose,
+    footer: e(Fragment, null,
+      err ? e("div", { style: { color: "var(--red)", fontWeight: 700, fontSize: 13, marginRight: "auto", alignSelf: "center" } }, err) : null,
+      e(Btn, { kind: "ghost", onClick: onClose }, "Cancel"),
+      e(Btn, { onClick: submit, disabled: busy }, busy ? "Saving…" : "Add")),
+  },
+    e("div", { style: { display: "grid", gap: 14 } },
+      e(Seg, { value: kind, onChange: pickKind, options: tabs }),
+      e("div", { className: "fgrid" },
+        e("div", null, e("label", { htmlFor: "mt-date", style: S.label }, "Date *"), e("input", { id: "mt-date", type: "date", value: date, onChange: ev => setDate(ev.target.value), style: S.input })),
+        e("div", null, e("label", { htmlFor: "mt-amt", style: S.label }, (kind === "escrow" ? "Amount paid from escrow" : "Amount") + " *"),
+          e("div", { style: { position: "relative" } }, e("span", { style: { position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", color: "var(--muted)", fontWeight: 600 } }, "$"),
+            e("input", { id: "mt-amt", value: amount, onChange: ev => setAmount(ev.target.value.replace(/[^\d.]/g, "")), inputMode: "decimal", style: Object.assign({}, S.input, { paddingLeft: 24 }) }))),
+        e("div", { className: "full" }, e("label", { htmlFor: "mt-bal", style: S.label }, "Principal balance after" + (calc == null ? " *" : "")),
+          e("div", { style: { position: "relative" } }, e("span", { style: { position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", color: "var(--muted)", fontWeight: 600 } }, "$"),
+            e("input", { id: "mt-bal", value: bal, onChange: ev => setBal(ev.target.value.replace(/[^\d.]/g, "")), inputMode: "decimal", placeholder: calc != null ? calc.toFixed(2) : "", style: Object.assign({}, S.input, { paddingLeft: 24 }) })),
+          e("div", { style: Object.assign({}, S.small, { marginTop: 5, lineHeight: 1.45 }) },
+            calc == null ? "Copy it from your statement." :
+            kind === "payment" ? "Calculated: " + money(calc, true) + " (interest " + money(interest, true) + ", escrow " + money(esc, true) + ", principal " + money(a - interest - esc, true) + "). Type the statement's balance to override."
+            : kind === "extra" ? "Calculated: " + money(calc, true) + ". All of it goes to principal."
+            : "Doesn't change your loan balance; it records taxes or insurance your lender paid."))),
+      e("div", { style: Object.assign({}, S.small, { lineHeight: 1.45 }) }, "When you later import a CSV from your lender, entries you added here are replaced by the matching bank transactions automatically.")));
+}
+
 function MortgagePanel({ home }) {
   const app = useApp();
   const an = mortgageAnalysis(home);
@@ -1209,15 +1266,18 @@ function MortgagePanel({ home }) {
   const [yr, setYr] = useState(years[0] || today().slice(0, 4));
   const [busy, setBusy] = useState(false);
   const fileRef = useRef(null);
+  const [adding, setAdding] = useState(false);
   const onFile = async ev => {
     const f = ev.target.files && ev.target.files[0]; ev.target.value = "";
     if (!f) return;
     setBusy(true);
     try {
       const incoming = parseMortgageCsv(await f.text());
-      const existing = jsonArr(home.mortgageTxns), seen = {};
-      existing.forEach(t => { seen[t[0]] = 1; });
+      const all = jsonArr(home.mortgageTxns), seen = {};
+      all.forEach(t => { seen[t[0]] = 1; });
       const fresh = incoming.filter(t => !seen[t[0]]);
+      // a hand-entered row is dropped once the bank file has the same amount within 5 days
+      const existing = all.filter(t => !(isManualTxn(t) && fresh.some(b => Math.abs(num(b[3]) - num(t[3])) < 0.01 && Math.abs(daysBetween(b[1], t[1])) <= 5)));
       if (!fresh.length) app.toast("No new transactions in that file");
       else {
         await app.save("properties", Object.assign({}, home, { mortgageTxns: JSON.stringify(sortTxns(existing.concat(fresh))) }));
@@ -1229,10 +1289,12 @@ function MortgagePanel({ home }) {
   };
   const importBtn = e(Fragment, null,
     e("input", { ref: fileRef, type: "file", accept: ".csv,text/csv", style: { display: "none" }, onChange: onFile }),
-    e(Btn, { onClick: () => fileRef.current && fileRef.current.click(), disabled: busy }, busy ? "Importing…" : "Import CSV"));
+    e(Btn, { kind: "ghost", onClick: () => fileRef.current && fileRef.current.click(), disabled: busy }, busy ? "Importing…" : "Import CSV"),
+    e(Btn, { onClick: () => setAdding(true) }, "Add payment"),
+    adding ? e(MortgageTxnModal, { home, onClose: () => setAdding(false) }) : null);
   if (!an.rows.length) return e(Fragment, null,
     e(PanelHead, { title: "Mortgage", right: importBtn }),
-    e(Empty, { title: "No mortgage transactions yet", text: "Export the transaction history (CSV) from your lender's website and import it here. Importing a newer file later only adds the new rows.", action: importBtn }));
+    e(Empty, { title: "No mortgage transactions yet", text: "Export the transaction history (CSV) from your lender's website and import it here. Importing a newer file later only adds the new rows. Or add payments one by one with Add payment." }));
   const pi = num(home.piPayment), esc = num(home.escrowPayment);
   const paidDown = an.original ? an.original - an.balance : 0;
   const pct = an.original ? paidDown / an.original * 100 : 0;
@@ -1263,7 +1325,8 @@ function MortgagePanel({ home }) {
             e("div", { style: Object.assign({}, S.small, { marginTop: 2 }) }, fmtDate(r.date) + ". " + (r.kind === "payment" && (r.interest || r.principal) ? "Principal " + money(r.principal, true) + ", interest " + money(r.interest, true) + ", escrow " + money(r.escrow, true) : SUB[r.kind] || ""))),
           e("div", { style: { textAlign: "right", flexShrink: 0 } },
             e("div", { className: "num", style: { fontWeight: 800 } }, money(r.kind === "escrow" || r.kind === "refund" ? -r.amount : r.amount, true)),
-            e("div", { className: "num", style: S.small }, "Bal. " + money(r.balance))))))),
+            e("div", { className: "num", style: S.small }, "Bal. " + money(r.balance)),
+            /^man-/.test(r.id) ? e(Btn, { kind: "link", small: true, style: { padding: "2px 0" }, onClick: () => app.confirm("Delete this " + money(Math.abs(r.amount), true) + " entry from " + fmtDate(r.date) + "?", () => app.save("properties", Object.assign({}, home, { mortgageTxns: JSON.stringify(jsonArr(home.mortgageTxns).filter(t => t[0] !== r.id)) })), "Delete") }, "Delete") : null))))),
       e("div", null,
         e(PanelHead, { title: "Loan details", right: e(Btn, { kind: "ghost", small: true, onClick: () => app.openForm("home", home) }, "Edit") }),
         e("div", { style: Object.assign({}, S.card, { padding: "4px 16px" }) },
